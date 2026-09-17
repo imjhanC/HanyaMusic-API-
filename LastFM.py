@@ -3,7 +3,8 @@ import os
 from dotenv import load_dotenv
 from typing import List, Dict, Any, Optional
 
-load_dotenv()
+_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Credentials", ".env")
+load_dotenv(dotenv_path=_env_path if os.path.exists(_env_path) else None)
 
 class LastFMClient:
     """

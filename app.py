@@ -19,8 +19,15 @@ from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import create_engine, text
 import os
 from dotenv import load_dotenv
-load_dotenv() ## Load the env file
+_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Credentials", ".env")
+load_dotenv(dotenv_path=_env_path if os.path.exists(_env_path) else None)
 import base64
+
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+POOL_WORKERS = int(os.getenv("POOL_WORKERS", "4"))
+YTDLP_AUTO_UPDATE = os.getenv("YTDLP_AUTO_UPDATE", "0") == "1"
+MERGE_LOCK_TTL = 300
 
 # Import from SQLAuth
 from SQLAuth import router as auth_router, get_current_user
@@ -30,7 +37,6 @@ from SQLPlaylist import router as playlists_router
 from AdvancedCache import AdvancedCache
 from RedisCache import RedisCache
 from RequestDeduplicator import RequestDeduplicator
-from LoadBalancer import LoadBalancer
 from SearchHelper import SearchHelper
 from LastFM import LastFMClient
 from ITunesAPI import ITunes
@@ -41,17 +47,31 @@ import bcrypt as bcrypt_lib
 from jose import JWTError, jwt
 from datetime import timedelta
 
-# get 60 mins rate limited if pull API to fast 
-limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
+# Rate limits are stored in Redis when available so all replicas share the same budget.
+def _make_limiter() -> Limiter:
+    try:
+        import redis as redis_lib
+        client = redis_lib.Redis(host=REDIS_HOST, port=REDIS_PORT, socket_connect_timeout=1)
+        client.ping()
+        return Limiter(
+            key_func=get_remote_address,
+            default_limits=["60/minute"],
+            storage_uri=f"redis://{REDIS_HOST}:{REDIS_PORT}",
+        )
+    except Exception:
+        return Limiter(key_func=get_remote_address, default_limits=["60/minute"])
+
+limiter = _make_limiter()
 app = FastAPI(title="HanyaMusic Music Streaming API", version="3.0.0")
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(SlowAPIMiddleware)
+# Bearer-token API: credentials are not cookies, so * origins is safe without allow_credentials.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -103,13 +123,13 @@ class VideoStreamMobileResponse(BaseModel):
 
 # ─── Caches & Infrastructure ─────────────────────────────────────────────────
 
-search_cache       = RedisCache(prefix="hanya:search:")
-audio_cache        = RedisCache(prefix="hanya:audio:")
-video_cache        = RedisCache(prefix="hanya:video:")
-video_mobile_cache = RedisCache(prefix="hanya:video_mobile:")
+search_cache       = RedisCache(host=REDIS_HOST, port=REDIS_PORT, prefix="hanya:search:")
+audio_cache        = RedisCache(host=REDIS_HOST, port=REDIS_PORT, prefix="hanya:audio:")
+video_cache        = RedisCache(host=REDIS_HOST, port=REDIS_PORT, prefix="hanya:video:")
+video_mobile_cache = RedisCache(host=REDIS_HOST, port=REDIS_PORT, prefix="hanya:video_mobile:")
+merge_locks        = RedisCache(host=REDIS_HOST, port=REDIS_PORT, prefix="hanya:lock:")
 
 request_deduplicator = RequestDeduplicator()
-load_balancer        = LoadBalancer()
 lastfm_client        = LastFMClient()
 itunes_client        = ITunes()
 
@@ -117,27 +137,53 @@ def create_cache_key(func_name: str, *args, **kwargs) -> str:
     key_data = f"{func_name}:{str(args)}:{str(sorted(kwargs.items()))}"
     return hashlib.md5(key_data.encode()).hexdigest()
 
-search_executors = [
-    concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"Search-Pool{i}")
-    for i in range(3)
-]
-audio_executors = [
-    concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"Audio-Pool{i}")
-    for i in range(3)
-]
-video_executors = [
-    concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"Video-Pool{i}")
-    for i in range(3)
-]
+search_executor = concurrent.futures.ThreadPoolExecutor(max_workers=POOL_WORKERS, thread_name_prefix="Search")
+audio_executor  = concurrent.futures.ThreadPoolExecutor(max_workers=POOL_WORKERS, thread_name_prefix="Audio")
+video_executor  = concurrent.futures.ThreadPoolExecutor(max_workers=POOL_WORKERS, thread_name_prefix="Video")
 
 # ─── Merged-video dir ────────────────────────────────────────────────────────
 _MERGED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'merged_videos')
 os.makedirs(_MERGED_DIR, exist_ok=True)
 app.mount("/merged", StaticFiles(directory=_MERGED_DIR), name="merged_videos")
 
-# ─── In-progress merge deduplication ─────────────────────────────────────────
+# ─── In-progress merge deduplication (local Event + Redis lock across replicas)
 _merge_in_progress: Dict[str, asyncio.Event] = {}
 _merge_lock = asyncio.Lock()
+
+
+def _merged_file_ready(path: str) -> bool:
+    return os.path.exists(path) and os.path.getsize(path) > 1_000_000
+
+
+async def _wait_for_merged_file(merged_path: str, timeout: float = MERGE_LOCK_TTL) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if _merged_file_ready(merged_path):
+            return True
+        await asyncio.sleep(0.4)
+    return False
+
+
+async def _claim_merge(video_id: str):
+    """Return ('owner', event) | ('wait_local', event) | ('wait_remote', None)."""
+    async with _merge_lock:
+        if video_id in _merge_in_progress:
+            return "wait_local", _merge_in_progress[video_id]
+        acquired = merge_locks.try_acquire_lock(f"merge:{video_id}", MERGE_LOCK_TTL)
+        if acquired is False:
+            return "wait_remote", None
+        event = asyncio.Event()
+        _merge_in_progress[video_id] = event
+        return "owner", event
+
+
+async def _finish_merge(video_id: str, event: Optional[asyncio.Event]) -> None:
+    if event is not None:
+        event.set()
+    async with _merge_lock:
+        _merge_in_progress.pop(video_id, None)
+    merge_locks.release_lock(f"merge:{video_id}")
 
 # ─── Background tasks ────────────────────────────────────────────────────────
 
@@ -159,7 +205,8 @@ async def run_yt_dlp_update():
         return False
 
 async def update_yt_dlp_daily():
-    print("[STARTUP] Running initial yt-dlp update...")
+    await asyncio.sleep(2)
+    print("[STARTUP] Running initial yt-dlp update in background...")
     await run_yt_dlp_update()
     while True:
         now = datetime.now()
@@ -202,14 +249,15 @@ async def periodic_merged_cleanup():
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(periodic_cache_cleanup())
-    asyncio.create_task(update_yt_dlp_daily())
     asyncio.create_task(periodic_merged_cleanup())
+    if YTDLP_AUTO_UPDATE:
+        asyncio.create_task(update_yt_dlp_daily())
     print("🚀 HanyaMusic API started — eager pre-merge enabled for fast first-play!")
 
 @app.on_event("shutdown")
 async def shutdown_event():
     print("Shutting down thread pools...")
-    for executor in search_executors + audio_executors + video_executors:
+    for executor in (search_executor, audio_executor, video_executor):
         executor.shutdown(wait=True)
     print("All thread pools shut down successfully")
 
@@ -225,10 +273,11 @@ async def cached_search(query: str, limit: Optional[int] = None) -> Tuple[List[S
     print(f"[SEARCH] Cache MISS for query: {query}")
 
     async def execute_search():
-        executor = load_balancer.get_least_loaded_executor(search_executors)
+        executor = search_executor
         loop = asyncio.get_event_loop()
         results = await loop.run_in_executor(executor, SearchHelper.perform_search, query.strip(), limit)
-        search_cache.set(cache_key, results, ttl_minutes=15)
+        if results:
+            search_cache.set(cache_key, results, ttl_minutes=15)
         return results
 
     results = await request_deduplicator.get_or_execute(cache_key, execute_search)
@@ -246,7 +295,7 @@ async def cached_audio_stream(video_id: str) -> Tuple[Dict, bool]:
     print(f"[AUDIO] Cache MISS for video_id: {video_id} (MP3)")
 
     async def execute_audio_stream():
-        executor = load_balancer.get_least_loaded_executor(audio_executors)
+        executor = audio_executor
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(executor, SearchHelper.get_audio_stream_url, video_id)
         result['headers'] = {
@@ -277,7 +326,7 @@ async def cached_video_stream(video_id: str) -> Tuple[VideoStreamResponse, bool]
     print(f"[VIDEO] Cache MISS for video_id: {video_id}")
 
     async def execute_video_stream():
-        executor = load_balancer.get_least_loaded_executor(video_executors)
+        executor = video_executor
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(executor, SearchHelper.get_video_stream_url, video_id)
         video_cache.set(cache_key, result, ttl_minutes=45)
@@ -307,7 +356,7 @@ async def cached_video_mobile_stream(
     print(f"[VIDEO-MOBILE] Cache MISS for video_id: {video_id}")
 
     async def execute_video_mobile_stream():
-        executor = load_balancer.get_least_loaded_executor(video_executors)
+        executor = video_executor
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(
             executor,
@@ -325,54 +374,53 @@ async def cached_video_mobile_stream(
 
 # ─── Eager pre-merge helper ───────────────────────────────────────────────────
 
-async def trigger_pre_merge(video_id: str, video_url: str, audio_url: str) -> None:
+async def trigger_pre_merge(video_id: str, video_url: str = "", audio_url: str = "") -> None:
     merged_path = os.path.join(_MERGED_DIR, f"{video_id}.mp4")
 
-    if os.path.exists(merged_path) and os.path.getsize(merged_path) > 1_000_000:
+    if _merged_file_ready(merged_path):
         print(f"[PRE-MERGE] Already exists for {video_id}, skipping")
         return
 
-    async with _merge_lock:
-        if video_id in _merge_in_progress:
-            print(f"[PRE-MERGE] Merge already in progress for {video_id}, skipping")
-            return
-        merge_event = asyncio.Event()
-        _merge_in_progress[video_id] = merge_event
+    role, merge_event = await _claim_merge(video_id)
+    if role != "owner":
+        print(f"[PRE-MERGE] Merge already in progress for {video_id} ({role}), skipping")
+        return
 
     print(f"[PRE-MERGE] Starting fast yt-dlp merge for {video_id}")
+    loop = asyncio.get_event_loop()
     try:
-        executor = load_balancer.get_least_loaded_executor(video_executors)
-        loop = asyncio.get_event_loop()
-
-        # ✅ Use fast yt-dlp concurrent fragment download instead of slow ffmpeg HTTP
         await loop.run_in_executor(
-            executor,
+            video_executor,
             lambda: SearchHelper.merge_video_audio_ytdlp_to_path(video_id, merged_path)
         )
         print(f"[PRE-MERGE] ✓ Done for {video_id} ({os.path.getsize(merged_path):,} bytes)")
     except Exception as e:
         print(f"[PRE-MERGE] ✗ Failed for {video_id}: {e}")
-        # Fallback to old ffmpeg method
-        try:
-            print(f"[PRE-MERGE] Falling back to ffmpeg for {video_id}")
-            await loop.run_in_executor(
-                executor,
-                lambda: SearchHelper.merge_video_audio_ffmpeg_to_path(
-                    video_url, audio_url, merged_path
+        if video_url and audio_url:
+            try:
+                print(f"[PRE-MERGE] Falling back to ffmpeg for {video_id}")
+                await loop.run_in_executor(
+                    video_executor,
+                    lambda: SearchHelper.merge_video_audio_ffmpeg_to_path(
+                        video_url, audio_url, merged_path
+                    )
                 )
-            )
-            print(f"[PRE-MERGE] ✓ Fallback succeeded for {video_id}")
-        except Exception as e2:
-            print(f"[PRE-MERGE] ✗ Fallback also failed for {video_id}: {e2}")
+                print(f"[PRE-MERGE] ✓ Fallback succeeded for {video_id}")
+            except Exception as e2:
+                print(f"[PRE-MERGE] ✗ Fallback also failed for {video_id}: {e2}")
+                try:
+                    if os.path.exists(merged_path):
+                        os.remove(merged_path)
+                except Exception:
+                    pass
+        else:
             try:
                 if os.path.exists(merged_path):
                     os.remove(merged_path)
             except Exception:
                 pass
     finally:
-        merge_event.set()
-        async with _merge_lock:
-            _merge_in_progress.pop(video_id, None)
+        await _finish_merge(video_id, merge_event)
 
 
 # ─── Fast fragmented-MP4 streaming endpoint (non-seekable, legacy) ───────────
@@ -390,7 +438,7 @@ async def stream_mobile_video(video_id: str, request: Request):
         video_url = cached['video_url']
         audio_url = cached['audio_url']
     else:
-        executor = load_balancer.get_least_loaded_executor(video_executors)
+        executor = video_executor
         loop = asyncio.get_event_loop()
         data = await loop.run_in_executor(
             executor,
@@ -448,7 +496,7 @@ async def proxy_video(video_id: str, request: Request):
     cached = video_mobile_cache.get(cache_key)
 
     if not cached:
-        executor = load_balancer.get_least_loaded_executor(video_executors)
+        executor = video_executor
         loop = asyncio.get_event_loop()
         data = await loop.run_in_executor(
             executor, SearchHelper.get_mobile_video_stream_url, video_id
@@ -504,43 +552,36 @@ async def proxy_video(video_id: str, request: Request):
         )
 
     # ── 3. Fast path: pre-merge already finished ──────────────────────────────
-    if os.path.exists(merged_path) and os.path.getsize(merged_path) > 1_000_000:
+    if _merged_file_ready(merged_path):
         print(f"[PROXY] ✓ Pre-merged file ready for {video_id} (instant serve)")
         return await serve_merged_file()
 
     # ── 4. Slow path: merge not yet done ─────────────────────────────────────
-    async with _merge_lock:
-        if video_id in _merge_in_progress:
-            # Pre-merge is running — piggyback on it
-            merge_event = _merge_in_progress[video_id]
-            i_am_merger = False
-            print(f"[PROXY] Pre-merge running for {video_id}, waiting on shared Event...")
-        else:
-            # No merge at all — we start one
-            merge_event = asyncio.Event()
-            _merge_in_progress[video_id] = merge_event
-            i_am_merger = True
+    role, merge_event = await _claim_merge(video_id)
 
-    if not i_am_merger:
-        # ── 4a. Wait for pre-merge (or another request's merge) to finish ──
+    if role == "wait_local":
+        print(f"[PROXY] Pre-merge running for {video_id}, waiting on shared Event...")
         try:
-            await asyncio.wait_for(merge_event.wait(), timeout=300)
+            await asyncio.wait_for(merge_event.wait(), timeout=MERGE_LOCK_TTL)
         except asyncio.TimeoutError:
             raise HTTPException(status_code=504, detail="Video merge timed out")
-
-        if os.path.exists(merged_path) and os.path.getsize(merged_path) > 1_000_000:
+        if _merged_file_ready(merged_path):
             return await serve_merged_file()
-        else:
-            raise HTTPException(status_code=500, detail="Video merge failed. Please retry.")
+        raise HTTPException(status_code=500, detail="Video merge failed. Please retry.")
+
+    if role == "wait_remote":
+        print(f"[PROXY] Merge running on another replica for {video_id}, waiting on disk...")
+        if await _wait_for_merged_file(merged_path):
+            return await serve_merged_file()
+        raise HTTPException(status_code=504, detail="Video merge timed out")
 
     # ── 4b. We are the merger (no pre-merge was triggered) ───────────────────
     print(f"[PROXY] No pre-merge found for {video_id}, merging now (fast yt-dlp)...")
     merge_succeeded = False
     try:
-        executor = load_balancer.get_least_loaded_executor(video_executors)
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(
-            executor,
+            video_executor,
             lambda: SearchHelper.merge_video_audio_ytdlp_to_path(video_id, merged_path)
         )
         merge_succeeded = True
@@ -548,7 +589,7 @@ async def proxy_video(video_id: str, request: Request):
         print(f"[PROXY] yt-dlp merge failed ({e}), falling back to ffmpeg...")
         try:
             await loop.run_in_executor(
-                executor,
+                video_executor,
                 lambda: SearchHelper.merge_video_audio_ffmpeg_to_path(
                     video_url, audio_url, merged_path
                 )
@@ -557,9 +598,7 @@ async def proxy_video(video_id: str, request: Request):
         except Exception as e2:
             print(f"[PROXY] ✗ Both merge methods failed for {video_id}: {e2}")
     finally:
-        merge_event.set()
-        async with _merge_lock:
-            _merge_in_progress.pop(video_id, None)
+        await _finish_merge(video_id, merge_event)
 
     if merge_succeeded:
         return await serve_merged_file()
@@ -605,10 +644,10 @@ async def root(request: Request):
     return {
         "message": "HanyaMusic — Seekable MP4 with eager pre-merge for instant first-play!",
         "performance": {
-            "search_threads": 12,
-            "audio_stream_threads": 12,
-            "video_stream_threads": 12,
-            "total_threads": 36,
+            "search_threads": POOL_WORKERS,
+            "audio_stream_threads": POOL_WORKERS,
+            "video_stream_threads": POOL_WORKERS,
+            "total_threads": POOL_WORKERS * 3,
             "audio_format": "MP3 ONLY (320kbps preferred)",
             "video_mobile": "Seekable MP4 via disk merge + 206 range support",
             "pre_merge": "Disk merge starts immediately after search resolves video_id",
@@ -736,7 +775,7 @@ async def search_exact_music_with_mv_mobile(
     ]
 
     loop = asyncio.get_event_loop()
-    executor = load_balancer.get_least_loaded_executor(search_executors)
+    executor = search_executor
 
     try:
         # Fire ALL searches in parallel — each runs in its own thread
@@ -791,72 +830,23 @@ async def search_exact_music_with_mv_mobile(
         cached['cached'] = True
 
         # Still fire pre-merge if file not ready
-        if not (os.path.exists(merged_path) and os.path.getsize(merged_path) > 1_000_000):
+        if not _merged_file_ready(merged_path):
             asyncio.create_task(
                 trigger_pre_merge(video_id, cached['video_url'], cached['audio_url'])
             )
         return cached
 
     # ── STEP 3: Fetch stream metadata + fire pre-merge CONCURRENTLY ───────────
-    # Run get_mobile_video_stream_url in background while we build the response.
-    # We need video_url + audio_url for the cache and for the fallback ffmpeg path.
     print(f"[SEARCH-MOBILE] Cache miss — extracting metadata for {video_id}")
 
     stream_meta_future = loop.run_in_executor(
-        load_balancer.get_least_loaded_executor(video_executors),
+        video_executor,
         SearchHelper.get_mobile_video_stream_url,
         video_id,
     )
 
-    # Also kick off pre-merge immediately using yt-dlp (doesn't need URLs upfront)
-    # It will re-fetch internally with concurrent fragments — this is the fast path
-    async with _merge_lock:
-        merge_already_running = video_id in _merge_in_progress
-        if not merge_already_running and not (
-            os.path.exists(merged_path) and os.path.getsize(merged_path) > 1_000_000
-        ):
-            merge_event = asyncio.Event()
-            _merge_in_progress[video_id] = merge_event
-
-    # Start the yt-dlp merge immediately in background (it fetches its own URLs)
-    async def _fast_pre_merge():
-        try:
-            merge_exec = load_balancer.get_least_loaded_executor(video_executors)
-            await loop.run_in_executor(
-                merge_exec,
-                lambda: SearchHelper.merge_video_audio_ytdlp_to_path(video_id, merged_path)
-            )
-            print(f"[PRE-MERGE] ✓ Fast pre-merge done for {video_id} "
-                  f"({os.path.getsize(merged_path):,} bytes)")
-        except Exception as e:
-            print(f"[PRE-MERGE] ✗ Fast pre-merge failed for {video_id}: {e}")
-            # Fallback: wait for metadata then use ffmpeg
-            try:
-                meta = await stream_meta_future
-                await loop.run_in_executor(
-                    load_balancer.get_least_loaded_executor(video_executors),
-                    lambda: SearchHelper.merge_video_audio_ffmpeg_to_path(
-                        meta['video_url'], meta['audio_url'], merged_path
-                    )
-                )
-                print(f"[PRE-MERGE] ✓ ffmpeg fallback done for {video_id}")
-            except Exception as e2:
-                print(f"[PRE-MERGE] ✗ ffmpeg fallback also failed for {video_id}: {e2}")
-                try:
-                    if os.path.exists(merged_path):
-                        os.remove(merged_path)
-                except Exception:
-                    pass
-        finally:
-            async with _merge_lock:
-                ev = _merge_in_progress.pop(video_id, None)
-                if ev:
-                    ev.set()
-
-    if not merge_already_running and not (
-        os.path.exists(merged_path) and os.path.getsize(merged_path) > 1_000_000
-    ):
-        asyncio.create_task(_fast_pre_merge())
+    if not _merged_file_ready(merged_path):
+        asyncio.create_task(trigger_pre_merge(video_id))
         print(f"[SEARCH-MOBILE] 🔥 Fast pre-merge task fired for {video_id}")
     else:
         print(f"[SEARCH-MOBILE] ✓ Merge already running or file exists for {video_id}")
@@ -885,8 +875,16 @@ async def search_exact_music_with_mv_mobile(
     stream_meta['stream_url'] = stream_url
     stream_meta['cached'] = False
 
-    # Cache the metadata for future requests
     video_mobile_cache.set(cache_key, stream_meta, ttl_minutes=45)
+
+    if not _merged_file_ready(merged_path):
+        asyncio.create_task(
+            trigger_pre_merge(
+                video_id,
+                stream_meta.get('video_url', ''),
+                stream_meta.get('audio_url', ''),
+            )
+        )
 
     return stream_meta
 
@@ -1028,45 +1026,50 @@ def top_country_songs(request: Request, country_code: str, limit: int = 100):
 
 @app.get("/health")
 async def health_check(request: Request):
-    return {
-        "status": "healthy",
+    db_ok = False
+    db_error = None
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            db_ok = True
+    except Exception as e:
+        db_error = str(e)
+
+    redis_ok = search_cache.ping()
+    healthy = db_ok
+    payload = {
+        "status": "healthy" if healthy and redis_ok else ("degraded" if healthy else "unhealthy"),
         "service": "HanyaMusic Music Streaming API",
-        "audio_format": "MP3 ONLY (320kbps preferred)",
-        "video_mobile": "Seekable MP4 — eager pre-merge + 206 range support",
+        "postgres": "ok" if db_ok else "error",
+        "redis": "ok" if redis_ok else "error",
         "thread_pools": {
-            "search_pools": len(search_executors),
-            "audio_pools": len(audio_executors),
-            "video_pools": len(video_executors),
-            "total_threads": 36
+            "search": POOL_WORKERS,
+            "audio": POOL_WORKERS,
+            "video": POOL_WORKERS,
         },
-        "cache_stats": {
-            "search_cache": search_cache.stats(),
-            "audio_cache": audio_cache.stats(),
-            "video_cache": video_cache.stats(),
-            "video_mobile_cache": video_mobile_cache.stats(),
-        }
     }
+    if db_error:
+        payload["postgres_error"] = db_error
+    return JSONResponse(status_code=200 if healthy else 503, content=payload)
 
 
 @app.get("/stats")
 async def performance_stats(request: Request):
     active_threads = {
-        "search": sum(len(e._threads) if e._threads else 0 for e in search_executors),
-        "audio":  sum(len(e._threads) if e._threads else 0 for e in audio_executors),
-        "video":  sum(len(e._threads) if e._threads else 0 for e in video_executors),
+        "search": len(search_executor._threads) if search_executor._threads else 0,
+        "audio":  len(audio_executor._threads) if audio_executor._threads else 0,
+        "video":  len(video_executor._threads) if video_executor._threads else 0,
     }
     return {
-        "performance_optimization": "ULTRA ACTIVE — eager pre-merge for instant first-play",
+        "performance_optimization": "eager pre-merge for instant first-play",
         "architecture": {
-            "search_endpoint":       f"{len(search_executors)} pools × 4 threads = 12 total",
-            "audio_stream_endpoint": f"{len(audio_executors)} pools × 4 threads = 12 total (MP3)",
-            "video_stream_endpoint": f"{len(video_executors)} pools × 4 threads = 12 total",
-            "total_worker_threads":  36,
+            "search_endpoint":       f"1 pool × {POOL_WORKERS} threads",
+            "audio_stream_endpoint": f"1 pool × {POOL_WORKERS} threads (MP3)",
+            "video_stream_endpoint": f"1 pool × {POOL_WORKERS} threads",
+            "total_worker_threads":  POOL_WORKERS * 3,
             "mobile_video": (
-                "Search endpoint triggers disk merge immediately (trigger_pre_merge). "
-                "/video/proxy/ serves from disk with 206. "
-                "Pre-merge done → instant. Still running → wait on shared Event. "
-                "No duplicate ffmpeg processes ever."
+                "Search triggers disk merge (Redis lock across replicas). "
+                "/video/proxy/ serves from disk with 206 range requests."
             )
         },
         "active_threads": active_threads,
@@ -1078,13 +1081,12 @@ async def performance_stats(request: Request):
             "video_mobile_cache": {**video_mobile_cache.stats(), "ttl_minutes": 45},
         },
         "concurrent_performance": {
-            "max_simultaneous_search": 12,
-            "max_simultaneous_audio":  12,
-            "max_simultaneous_video":  12,
-            "request_deduplication":   "Active",
-            "load_balancing":          "Active",
-            "merge_deduplication":     "Active (asyncio.Event per video_id)",
-            "eager_pre_merge":         "Active (fired on /search/exactwithMVMobile + /streamvideo/mobile)",
+            "max_simultaneous_search": POOL_WORKERS,
+            "max_simultaneous_audio":  POOL_WORKERS,
+            "max_simultaneous_video":  POOL_WORKERS,
+            "request_deduplication":   "Active (in-process)",
+            "merge_deduplication":     "Active (local Event + Redis SET NX)",
+            "eager_pre_merge":         "Active",
         }
     }
 

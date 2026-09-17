@@ -7,7 +7,8 @@ from typing import Optional
 from jose import JWTError, jwt
 import bcrypt as bcrypt_lib
 import base64
-import secrets  # <-- ADDED for refresh tokens
+import os
+import secrets
 from RedisCache import RedisCache
 
 from SQLconn import get_db
@@ -44,10 +45,13 @@ class RefreshTokenRequest(BaseModel): # <-- ADDED
 
 # ─── Configuration ───────────────────────────────────────────────────────────
 
-SECRET_KEY = "HANYAMUSIC_SECRET_KEY_PLEASE_CHANGE_IN_PRODUCTION"  # TODO: Move to .env
+SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY:
+    print("[AUTH] WARNING: SECRET_KEY is not set; using an ephemeral key. Tokens reset on restart.")
+    SECRET_KEY = secrets.token_urlsafe(32)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
-REFRESH_TOKEN_EXPIRE_DAYS = 30 # <-- ADDED
+REFRESH_TOKEN_EXPIRE_DAYS = 30
 
 # ─── Password Helpers ────────────────────────────────────────────────────────
 
@@ -67,13 +71,17 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token") # Make sure tokenUrl
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=15))
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
 
-auth_cache = RedisCache(prefix="hanya:auth:")
+auth_cache = RedisCache(
+    host=os.getenv("REDIS_HOST", "localhost"),
+    port=int(os.getenv("REDIS_PORT", "6379")),
+    prefix="hanya:auth:",
+)
 
 class CachedUser:
     def __init__(self, data: dict):

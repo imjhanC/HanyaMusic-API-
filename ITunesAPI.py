@@ -3,9 +3,10 @@ from typing import Optional, List, Dict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import random
-from dotenv import load_dotenv
 import os 
-load_dotenv() # Load from env file 
+from dotenv import load_dotenv
+_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Credentials", ".env")
+load_dotenv(dotenv_path=_env_path if os.path.exists(_env_path) else None) 
 
 class ITunes:
     BASE_URL = os.getenv("ITUNES_BASE_URL")

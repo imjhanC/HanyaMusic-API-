@@ -1,0 +1,13 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.git/
+.gitignore
+merged_videos/
+*.log
+cookies.txt
+.env
+Credentials/.env

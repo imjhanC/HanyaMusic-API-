@@ -86,6 +86,33 @@ class RedisCache:
             print(f"[REDIS] Error deleting key {key}: {e}")
             return False
 
+    def ping(self) -> bool:
+        if not self._enabled:
+            return False
+        try:
+            return bool(self._client.ping())
+        except Exception:
+            return False
+
+    def try_acquire_lock(self, key: str, ttl_seconds: int = 300):
+        """SET NX lock. True=acquired, False=held elsewhere, None=Redis unavailable."""
+        if not self._enabled:
+            return None
+        try:
+            ok = self._client.set(self._get_key(key), "1", nx=True, ex=ttl_seconds)
+            return bool(ok)
+        except Exception as e:
+            print(f"[REDIS] Lock acquire error for {key}: {e}")
+            return None
+
+    def release_lock(self, key: str) -> None:
+        if not self._enabled:
+            return
+        try:
+            self._client.delete(self._get_key(key))
+        except Exception as e:
+            print(f"[REDIS] Lock release error for {key}: {e}")
+
     def clear(self) -> bool:
         """Clear all keys with this prefix."""
         if not self._enabled:

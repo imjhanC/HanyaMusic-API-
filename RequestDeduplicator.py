@@ -2,35 +2,33 @@ import asyncio
 import threading
 from typing import Callable, Any
 
+
 class RequestDeduplicator:
     """
-    System to prevent redundant identical requests from executing simultaneously.
-    If a request for the same key is in progress, subsequent calls wait for its result.
+    Prevent identical in-flight requests from running twice in this process.
+    Cross-replica dedup for merges is handled separately via Redis locks.
     """
+
     def __init__(self):
         self._active_requests = {}
-        self._lock = threading.RLock()
-    
+        self._lock = threading.Lock()
+
     async def get_or_execute(self, key: str, coroutine_func: Callable, *args: Any, **kwargs: Any) -> Any:
-        """
-        Executes the coroutine function with the provided key, or waits for an existing one.
-        """
+        loop = asyncio.get_running_loop()
+        created = False
         with self._lock:
-            if key in self._active_requests:
-                # Wait for existing request to complete
+            future = self._active_requests.get(key)
+            if future is None:
+                future = loop.create_task(coroutine_func(*args, **kwargs))
+                self._active_requests[key] = future
+                created = True
+                print(f"[DEDUP] Creating new request: {key}")
+            else:
                 print(f"[DEDUP] Waiting for existing request: {key}")
-                return await self._active_requests[key]
-        
-        # Create new request
-        print(f"[DEDUP] Creating new request: {key}")
-        future = asyncio.create_task(coroutine_func(*args, **kwargs))
-        
-        with self._lock:
-            self._active_requests[key] = future
-        
+
         try:
-            result = await future
-            return result
+            return await future
         finally:
-            with self._lock:
-                self._active_requests.pop(key, None)
+            if created:
+                with self._lock:
+                    self._active_requests.pop(key, None)
