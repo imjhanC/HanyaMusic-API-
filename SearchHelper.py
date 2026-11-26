@@ -1,6 +1,7 @@
 import yt_dlp
 import threading
 import os
+import re
 import uuid
 import subprocess
 import tempfile
@@ -83,6 +84,77 @@ class SearchHelper:
         if duration is not None and duration < 61:
             return False
         return True
+
+    _REJECT_AUDIO = re.compile(
+        r"("
+        r"\bmusic\s*videos?\b|\bofficial\s+videos?\b|\bofficial\s+mvs?\b|"
+        r"\bm\s*/\s*v\b|\(mv\)|\[mv\]|\bmv\b|"
+        r"\bvideo\s+oficial\b|\bclip\s+officiel\b|\boffizielles\s+video\b|"
+        r"\bvideoclip\b|\bvideo\s+musicale\b|\bclipe\s+oficial\b|"
+        r"\blive\s+(at|from|in|on|performance|version|session|concert|clip|stage)\b|"
+        r"[\(\[]\s*live\s*[\)\]]|"
+        r"\ben\s+vivo\b|\bao\s+vivo\b|\bdal\s+vivo\b|\ben\s+concert\b|"
+        r"\bconcert\b|\bconcierto\b|\bfan\s*cams?\b|\bfancams?\b|"
+        r"\bdance\s+practice\b|\bdance\s+ver(?:sion)?\b|\bstage\s+mix\b|"
+        r"뮤직비디오|뮤비|직캠|무대|라이브|공연|"
+        r"ミュージックビデオ|ライブ|"
+        r"音乐视频|官方\s*MV|现场版|現場版|演唱会|演唱會|直播|"
+        r"فيديو\s*كليب"
+        r")",
+        re.IGNORECASE,
+    )
+    _OFFICIAL_AUDIO = (
+        "official audio",
+        "audio officiel",
+        "audio oficial",
+        "offizielles audio",
+        "audio ufficiale",
+        "官方音频",
+        "官方音源",
+        "公式音源",
+        "公式オーディオ",
+        "오디오",
+    )
+    _LYRICS = re.compile(
+        r"(\blyrics?\b|\bletra\b|\bparoles\b|歌词|歌詞|가사)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def is_studio_audio(cls, title: str, uploader: str = "") -> bool:
+        """Studio upload, not a music video or live performance."""
+        text = f"{title or ''} {uploader or ''}"
+        if cls._REJECT_AUDIO.search(text):
+            return False
+        return True
+
+    @classmethod
+    def _audio_rank(cls, title: str, uploader: str = "") -> int:
+        title_l = (title or "").casefold()
+        uploader_l = (uploader or "").casefold()
+        if any(phrase in title_l for phrase in cls._OFFICIAL_AUDIO):
+            return 0
+        if uploader_l.endswith("- topic") or uploader_l.endswith(" topic"):
+            return 1
+        if re.search(r"\baudio\b", title_l) or "音源" in title:
+            return 2
+        if cls._LYRICS.search(title or ""):
+            return 3
+        return 4
+
+    @classmethod
+    def pick_studio_audio(cls, results: List[Dict]) -> Optional[Dict]:
+        ranked = []
+        for item in results or []:
+            title = item.get("title") or ""
+            uploader = item.get("uploader") or ""
+            if not cls.is_studio_audio(title, uploader):
+                continue
+            ranked.append((cls._audio_rank(title, uploader), item))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda pair: pair[0])
+        return ranked[0][1]
 
     # Perform search based on keywords and return 20 results
     @classmethod

@@ -18,6 +18,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import create_engine, text
 import os
+import importlib.util
 from dotenv import load_dotenv
 _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Credentials", ".env")
 load_dotenv(dotenv_path=_env_path if os.path.exists(_env_path) else None)
@@ -81,6 +82,17 @@ app.include_router(auth_router)
 # Include playlists router
 app.include_router(playlists_router)
 
+_lyrics_path = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "Lyric",
+    "Lyric Searcher",
+    "lyricSearcherEndpoints.py",
+)
+_lyrics_spec = importlib.util.spec_from_file_location("lyricSearcherEndpoints", _lyrics_path)
+_lyrics_module = importlib.util.module_from_spec(_lyrics_spec)
+_lyrics_spec.loader.exec_module(_lyrics_module)
+app.include_router(_lyrics_module.router)
+
 # Pydantic Models for music endpoints
 class SearchResult(BaseModel):
     title: str
@@ -108,6 +120,7 @@ class VideoStreamResponse(BaseModel):
     thumbnail_url: str
     quality: str
     stream_type: str
+    music_video: bool = True
     cached: Optional[bool] = False
 
 class VideoStreamMobileResponse(BaseModel):
@@ -119,6 +132,7 @@ class VideoStreamMobileResponse(BaseModel):
     thumbnail_url: str
     quality: str
     stream_type: str
+    music_video: bool = True
     cached: Optional[bool] = False
 
 # ─── Caches & Infrastructure ─────────────────────────────────────────────────
@@ -142,7 +156,10 @@ audio_executor  = concurrent.futures.ThreadPoolExecutor(max_workers=POOL_WORKERS
 video_executor  = concurrent.futures.ThreadPoolExecutor(max_workers=POOL_WORKERS, thread_name_prefix="Video")
 
 # ─── Merged-video dir ────────────────────────────────────────────────────────
-_MERGED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'merged_videos')
+_MERGED_DIR = os.getenv(
+    "MERGED_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "Server Temp Storage", "merged_videos"),
+)
 os.makedirs(_MERGED_DIR, exist_ok=True)
 app.mount("/merged", StaticFiles(directory=_MERGED_DIR), name="merged_videos")
 
@@ -685,13 +702,23 @@ async def search_exact_music(
 
     try:
         combined_query = f"{song_title} {artist}"
-        results, _ = await cached_search(f"{combined_query} official audio", limit=1)
-        if not results:
-            results, _ = await cached_search(f"{combined_query} audio", limit=1)
-        if not results:
-            raise HTTPException(status_code=404, detail="No exact match found")
+        queries = [
+            f"{combined_query} official audio",
+            f"{combined_query} audio",
+            combined_query,
+            f"{combined_query} topic",
+        ]
+        chosen = None
+        for query in queries:
+            results, _ = await cached_search(query, limit=8)
+            chosen = SearchHelper.pick_studio_audio(results or [])
+            if chosen:
+                print(f"[SEARCH-EXACT] Studio audio via '{query}': {chosen.get('title')}")
+                break
+        if not chosen:
+            raise HTTPException(status_code=404, detail="No studio audio match found")
 
-        video_id = results[0]['videoId']
+        video_id = chosen["videoId"]
         stream_result, stream_from_cache = await cached_audio_stream(video_id)
         return stream_result
 
@@ -700,6 +727,56 @@ async def search_exact_music(
     except Exception as e:
         print(f"[SEARCH-EXACT] Error: {e}")
         raise HTTPException(status_code=500, detail="Exact search failed")
+
+
+async def _itunes_song_thumbnail(song_title: str, artist: str) -> str:
+    loop = asyncio.get_running_loop()
+    try:
+        artwork = await loop.run_in_executor(
+            None, itunes_client.get_song_artwork, song_title, artist
+        )
+        return artwork or ""
+    except Exception as e:
+        print(f"[ITUNES] Song thumbnail failed: {e}")
+        return ""
+
+
+def _music_video_fallback(song_title: str, artist: str, thumbnail_url: str, mobile: bool = False) -> dict:
+    payload = {
+        "video_url": "",
+        "audio_url": "",
+        "title": f"{song_title} - {artist}",
+        "duration": 0,
+        "thumbnail_url": thumbnail_url,
+        "quality": "",
+        "stream_type": "",
+        "music_video": False,
+        "cached": False,
+    }
+    if mobile:
+        payload["stream_url"] = ""
+    return payload
+
+
+async def _search_mv_video_id(song_title: str, artist: str) -> Optional[str]:
+    combined_query = f"{song_title} {artist}"
+    search_terms = [
+        f"{combined_query} official music video",
+        f"{combined_query} music video",
+        f"{combined_query} mv",
+        f"{combined_query} color coded",
+        f"{combined_query} visualizer",
+        f"{combined_query} lyrics video",
+        f"{combined_query} official video",
+        f"{combined_query} audio",
+    ]
+    for search_term in search_terms:
+        results, _ = await cached_search(search_term, limit=3)
+        if results:
+            video_id = results[0]["videoId"]
+            print(f"[SEARCH-EXACTMV] Match via '{search_term}': {video_id}")
+            return video_id
+    return None
 
 
 @app.get("/search/exactwithMV", response_model=VideoStreamResponse)
@@ -713,33 +790,26 @@ async def search_exact_music_with_mv(
     if not artist or len(artist.strip()) < 2:
         raise HTTPException(status_code=400, detail="Artist name must be at least 2 characters")
 
+    thumbnail_task = asyncio.create_task(_itunes_song_thumbnail(song_title, artist))
+    video_id = None
     try:
-        combined_query = f"{song_title} {artist}"
-        search_terms = [
-            f"{combined_query} official music video",
-            f"{combined_query} music video",
-            f"{combined_query} mv",
-            f"{combined_query} color coded",
-            f"{combined_query} visualizer",
-            f"{combined_query} lyrics video",
-            f"{combined_query} official video",
-            f"{combined_query} audio"
-        ]
+        video_id = await asyncio.wait_for(_search_mv_video_id(song_title, artist), timeout=5)
+    except asyncio.TimeoutError:
+        print(f"[SEARCH-EXACTMV] No music video within 5s for '{song_title}' by '{artist}'")
+    except Exception as e:
+        print(f"[SEARCH-EXACTMV] Error: {e}")
+        thumbnail_task.cancel()
+        raise HTTPException(status_code=500, detail=f"Exact MV search failed: {str(e)}")
 
-        video_id = None
-        for search_term in search_terms:
-            results, _ = await cached_search(search_term, limit=3)
-            if results:
-                video_id = results[0]['videoId']
-                print(f"[SEARCH-EXACTMV] Match via '{search_term}': {video_id}")
-                break
+    if not video_id:
+        return _music_video_fallback(song_title, artist, await thumbnail_task)
 
-        if not video_id:
-            raise HTTPException(status_code=404, detail=f"No video found for '{song_title}' by '{artist}'")
-
-        stream_result, from_cache = await cached_video_stream(video_id)
+    thumbnail_task.cancel()
+    try:
+        stream_result, _ = await cached_video_stream(video_id)
+        if isinstance(stream_result, dict):
+            stream_result["music_video"] = True
         return stream_result
-
     except HTTPException:
         raise
     except Exception as e:
@@ -774,42 +844,63 @@ async def search_exact_music_with_mv_mobile(
         f"{combined_query} audio",
     ]
 
-    loop = asyncio.get_event_loop()
+    thumbnail_task = asyncio.create_task(_itunes_song_thumbnail(song_title, artist))
+    loop = asyncio.get_running_loop()
     executor = search_executor
+    video_id = None
 
-    try:
-        # Fire ALL searches in parallel — each runs in its own thread
-        search_futures = [
-            loop.run_in_executor(
+    async def _parallel_mv_search() -> Optional[str]:
+        tasks = [
+            asyncio.create_task(loop.run_in_executor(
                 executor,
                 SearchHelper.perform_search_first_result,
-                term
-            )
+                term,
+            ))
             for term in priority_terms
         ]
-
-        # Collect results respecting priority order:
-        # asyncio.gather preserves order, so results[0] = highest priority term
-        search_results = await asyncio.gather(*search_futures, return_exceptions=True)
-
-        video_id = None
-        for i, result in enumerate(search_results):
-            if isinstance(result, str) and result:
-                video_id = result
-                print(f"[SEARCH-MOBILE] ✓ Hit on '{priority_terms[i]}': {video_id}")
+        pending = set(tasks)
+        finished = {}
+        deadline = loop.time() + 5
+        while pending:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 break
-
-        if not video_id:
-            raise HTTPException(
-                status_code=404,
-                detail=f"No video found for '{song_title}' by '{artist}'"
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
             )
+            for task in done:
+                try:
+                    finished[task] = task.result()
+                except Exception:
+                    finished[task] = None
+            for task, term in zip(tasks, priority_terms):
+                if task not in finished:
+                    break
+                result = finished[task]
+                if isinstance(result, str) and result:
+                    for leftover in pending:
+                        leftover.cancel()
+                    print(f"[SEARCH-MOBILE] ✓ Hit on '{term}': {result}")
+                    return result
+            else:
+                return None
+        for leftover in pending:
+            leftover.cancel()
+        return None
 
-    except HTTPException:
-        raise
+    try:
+        video_id = await _parallel_mv_search()
+    except asyncio.TimeoutError:
+        print(f"[SEARCH-MOBILE] No music video within 5s for '{song_title}' by '{artist}'")
     except Exception as e:
         print(f"[SEARCH-MOBILE] Parallel search error: {e}")
+        thumbnail_task.cancel()
         raise HTTPException(status_code=500, detail=f"Search failed: {str(e)}")
+
+    if not video_id:
+        return _music_video_fallback(song_title, artist, await thumbnail_task, mobile=True)
+
+    thumbnail_task.cancel()
 
     # ── STEP 2: Build response immediately — NO extra yt-dlp info extraction ──
     # merge_video_audio_ytdlp_to_path fetches everything it needs itself.
@@ -828,6 +919,7 @@ async def search_exact_music_with_mv_mobile(
         print(f"[SEARCH-MOBILE] ✓ Metadata cache hit for {video_id}")
         cached['stream_url'] = stream_url
         cached['cached'] = True
+        cached['music_video'] = True
 
         # Still fire pre-merge if file not ready
         if not _merged_file_ready(merged_path):
@@ -868,12 +960,14 @@ async def search_exact_music_with_mv_mobile(
             'thumbnail_url': f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg",
             'quality':       'Unknown',
             'stream_type':   'separate',
+            'music_video':   True,
             'cached':        False,
         }
         return minimal_response
 
     stream_meta['stream_url'] = stream_url
     stream_meta['cached'] = False
+    stream_meta['music_video'] = True
 
     video_mobile_cache.set(cache_key, stream_meta, ttl_minutes=45)
 

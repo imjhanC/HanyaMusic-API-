@@ -479,3 +479,37 @@ class ITunes:
             })
 
         return songs
+
+    def get_song_artwork(self, song_name: str, artist: str) -> Optional[str]:
+        """Artwork URL for one song. Prefers a title and artist match."""
+        if not self.BASE_URL:
+            return None
+        params = {
+            "term": f"{song_name} {artist}",
+            "entity": "song",
+            "limit": 5,
+            "country": self.country,
+        }
+        try:
+            response = requests.get(f"{self.BASE_URL}/search", params=params, timeout=5)
+            response.raise_for_status()
+            results = response.json().get("results", [])
+        except requests.RequestException as e:
+            print(f"[ITUNES] Song artwork lookup failed: {e}")
+            return None
+
+        song_key = song_name.lower().strip()
+        artist_key = artist.lower().strip()
+        chosen = None
+        for item in results:
+            title = (item.get("trackName") or "").lower()
+            name = (item.get("artistName") or "").lower()
+            if song_key in title and artist_key in name and item.get("artworkUrl100"):
+                chosen = item
+                break
+        if chosen is None:
+            chosen = next((item for item in results if item.get("artworkUrl100")), None)
+        if not chosen:
+            return None
+        artwork = chosen["artworkUrl100"]
+        return artwork.replace("100x100bb", "600x600bb")

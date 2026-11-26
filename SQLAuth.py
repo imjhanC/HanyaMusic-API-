@@ -34,13 +34,13 @@ class UserResponse(BaseModel):
 
 class Token(BaseModel):
     access_token: str
-    refresh_token: str  # <-- ADDED
+    refresh_token: str 
     token_type: str
 
 class TokenData(BaseModel):
     username: Optional[str] = None
 
-class RefreshTokenRequest(BaseModel): # <-- ADDED
+class RefreshTokenRequest(BaseModel): 
     refresh_token: str
 
 # ─── Configuration ───────────────────────────────────────────────────────────
