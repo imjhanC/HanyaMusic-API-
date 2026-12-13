@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, status, HTTPException, Form, File, UploadFile
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from datetime import datetime, timedelta
@@ -147,6 +147,22 @@ async def get_current_user(token: str = Depends(oauth2_scheme), db: Session = De
         print(f"[AUTH_CACHE] Failed to cache user: {e}")
 
     return user
+
+
+_optional_bearer = HTTPBearer(auto_error=False)
+
+
+async def get_optional_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
+    db: Session = Depends(get_db),
+):
+    """A missing or invalid token still allows the request. Search and stream stay public."""
+    if credentials is None or not credentials.credentials:
+        return None
+    try:
+        return await get_current_user(credentials.credentials, db)
+    except HTTPException:
+        return None
 
 # ─── Router Setup ────────────────────────────────────────────────────────────
 

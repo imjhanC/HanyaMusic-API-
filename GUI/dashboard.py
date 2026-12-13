@@ -62,10 +62,10 @@ if HAS_GUI:
         def __init__(
             self,
             mode_title: str = "Multi-Instance Cluster",
-            initial_replicas: int = 1,
+            initial_replicas: int = 2,
             autoscale_enabled: bool = False,
-            autoscale_min: int = 1,
-            autoscale_max: int = 5,
+            autoscale_min: int = 2,
+            autoscale_max: int = 3,
             start_time: float = None,
             on_scale_requested: Optional[Callable[[int], bool]] = None,
             on_autoscale_toggled: Optional[Callable[[bool], None]] = None,
@@ -167,8 +167,7 @@ if HAS_GUI:
             ).pack(side="left", padx=(16, 8), pady=10)
 
             scale_options = [
-                "1 Instance", "2 Replicas", "3 Replicas", "4 Replicas",
-                "5 Replicas", "6 Replicas", "8 Replicas", "10 Replicas"
+                "1 Instance", "2 Replicas", "3 Replicas",
             ]
             self.scale_menu = ctk.CTkOptionMenu(
                 control_bar,
@@ -626,7 +625,9 @@ if __name__ == "__main__":
     try:
         app = ClusterManagerGUI(
             mode_title="Standalone Preview",
-            initial_replicas=1,
+            initial_replicas=2,
+            autoscale_min=2,
+            autoscale_max=3,
             autoscale_enabled=False,
             log_callback=print,
         )

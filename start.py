@@ -39,12 +39,12 @@ _firebase_status_str    = "Pending..."
 gui_app                 = None
 _start_time             = time.time()
 _all_logs_buffer        = []
-_current_replica_count  = 1
+_current_replica_count  = 2
 _scale_lock             = threading.Lock()
 _autoscale_stop         = threading.Event()
 _autoscale_enabled      = False
-_autoscale_min          = 1
-_autoscale_max          = 5
+_autoscale_min          = 2
+_autoscale_max          = 3
 
 
 def log_message(msg: str) -> None:
@@ -425,11 +425,11 @@ def autoscale_loop(interval: int = 20, cooldown: int = 90) -> None:
 def main():
     global gui_app, _autoscale_enabled, _autoscale_min, _autoscale_max
     parser = argparse.ArgumentParser(description="HanyaMusic API Cluster Launcher")
-    parser.add_argument("--scale", "-s", type=int, default=1, help="Number of API container replicas to launch (default: 1)")
+    parser.add_argument("--scale", "-s", type=int, default=2, help="Number of API container replicas to launch (default: 2)")
     parser.add_argument("--autoscale", action="store_true", help="Enable CPU/merge autoscaling (default on in Docker mode)")
     parser.add_argument("--no-autoscale", action="store_true", help="Disable autoscaling")
-    parser.add_argument("--min-replicas", type=int, default=1, help="Autoscaler floor (default: 1)")
-    parser.add_argument("--max-replicas", type=int, default=5, help="Autoscaler ceiling (default: 5)")
+    parser.add_argument("--min-replicas", type=int, default=2, help="Autoscaler floor (default: 2)")
+    parser.add_argument("--max-replicas", type=int, default=3, help="Autoscaler ceiling (default: 3)")
     parser.add_argument("--local", "--no-docker", action="store_true", help="Run in single-instance local uvicorn mode")
     parser.add_argument("--headless", "--no-gui", action="store_true", help="Run without graphical interface")
     parser.add_argument("--no-start-docker", action="store_true", help="Do not attempt to auto-start Docker Desktop")

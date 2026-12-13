@@ -1,0 +1,217 @@
+HanyaMusic listening endpoints
+All of these need a logged-in user.
+
+Header
+  Authorization: Bearer <access_token>
+
+Base URL
+  http://127.0.0.1:8000
+
+A stream request does not count as a play by itself.
+If the stream request includes this header, the response also contains play_id.
+That play is open. Call finish with the seconds they heard.
+The next signed-in stream closes an unfinished play as a skip.
+
+
+0. GET /stream/{video_id}
+Same audio URL as before. With the header above, the response adds play_id.
+Without the header, play_id is left out and no listen is opened.
+
+
+1. POST /plays/start
+Open a listen. Nothing is counted yet.
+
+Body
+  video_id            YouTube id, 6 to 20 characters. Required.
+  title               Required.
+  artist              Required when this video is not already in the catalog.
+  duration_seconds    Length of the song in seconds, 1 to 86400. Send this so the 20% rule can run.
+  thumbnail_url       Optional.
+
+Returns
+  play_id, video_id, song_id, title, artist, genres
+  duration_seconds, listened_seconds (null), counted (null)
+  reason "still playing"
+  play_count, thumbnail_url, played_at, finished_at (null)
+
+Keep play_id. Finish uses it.
+If another listen was still open, that one is closed as a skip.
+
+
+2. POST /plays/{play_id}/finish
+Save how long the user stayed.
+
+Body
+  listened_seconds    Seconds they actually heard, 0 to 86400. Required.
+
+Returns the same play object, with listened_seconds, counted, finished_at, and a reason.
+
+  counted true,  reason "heard enough of the song"
+      They stayed for at least 20% of duration_seconds.
+      The song's play count goes up by one.
+
+  counted false, reason "left before 20% of the song"
+      A skip. The play count does not change.
+
+  counted false, reason "duration unknown, so this play is not counted"
+      duration_seconds was missing, so the 20% rule cannot be applied.
+
+Calling finish again on the same play returns the saved result and does not add another play.
+404 if the play belongs to someone else or does not exist.
+
+
+3. GET /plays/current
+The listen that is still open. Use this when the app restarts and still has a song on.
+
+Returns the same play object as start, with reason "still playing".
+404 when nothing is open.
+
+
+4. GET /plays/recent?limit=20
+Songs this user actually listened to, newest first. Skips are left out.
+limit is 1 to 50. Default 20.
+
+Each song
+  video_id, title, artist, genres, duration_seconds
+  thumbnail_url, play_count, listened_seconds, played_at
+
+
+5. POST /likes
+Save one Like. Liking the same video again updates it and does not add a second row.
+
+Body
+  video_id            Required.
+  title               Required.
+  artist              Optional. Required only when the video is not in the catalog yet.
+  thumbnail_url       Optional.
+  duration_seconds    Optional.
+
+Returns
+  video_id, liked true, created true the first time and false after that
+
+
+6. GET /likes?limit=50
+This user's likes, newest first.
+limit is 1 to 100. Default 50.
+
+Each song
+  video_id, title, artist, genres, duration_seconds
+  thumbnail_url, play_count, liked_at
+
+
+7. DELETE /likes/{video_id}
+Remove that Like.
+
+Returns
+  video_id, liked false
+
+404 if they had not liked it.
+
+
+8. GET /recommendations/similar?video_id=&limit=20
+Other catalog songs that share this song's genre.
+limit is 1 to 50. Default 20.
+
+Returns
+  songs: video_id, title, artist, genres, duration_seconds, thumbnail_url, play_count
+  reason "same genre"
+
+Empty songs when
+  reason "this song is not in the catalog yet"
+  reason "this song has no genre"
+
+
+9. GET /recommendations/chart?limit=20
+Songs ranked by qualified plays from people using this service.
+A play counts only after finish says they heard at least 20%.
+limit is 1 to 50. Default 20.
+
+Returns
+  songs: video_id, title, artist, genres, duration_seconds, thumbnail_url, play_count
+
+
+10. GET /recommendations/playlist?video_id=&limit=20
+Tracks saved on the same playlist as this video.
+Uses this user's playlists and public playlists. Private lists of other users stay hidden.
+limit is 1 to 50. Default 20.
+
+Each song
+  video_id, title, artist, duration_seconds, thumbnail_url, shared_playlists
+
+
+11. GET /recommendations/for-you?limit=10
+Recommendations from when and how long this user listens.
+Weekday and weekend are separate. The current hour is used, and the hours beside it count once there is enough history.
+limit is 1 to 30. Default 10.
+
+Returns
+  songs: the usual song fields, plus score and reasons
+  reason "your listening pattern"
+
+Before they have a listen that counted
+  songs []
+  reason "no listening history yet"
+
+With only a little history, reasons include
+  "not enough plays at this time, using overall taste"
+
+A song they just played is ranked lower. A song they keep skipping is ranked lower.
+Videos with no genre are not used as taste.
+Hidden songs and artists are left out.
+
+
+12. POST /blocks
+Hide a song or an artist from the radio, similar songs, and for-you.
+
+Body, one of these
+  video_id and optional title, artist     Hide that song.
+  artist                                   Hide that performer. Leave video_id out.
+
+Returns
+  video_id, artist, blocked true
+
+Sending the same one again just refreshes it.
+
+
+13. GET /blocks
+songs: video_id, title, artist, blocked_at
+artists: artist, blocked_at
+
+
+14. DELETE /blocks/songs/{video_id}
+Stop hiding that song.
+404 if it was not hidden.
+
+
+15. DELETE /blocks/artists?artist=
+Stop hiding that artist. The name is the query string, so spaces are fine.
+404 if it was not hidden.
+
+
+16. GET /searches?limit=20
+This user's recent searches, newest first.
+limit is 1 to 30. Default 20.
+
+A signed-in GET /search?q= saves the query.
+The same words again move that search to the top. The 30 newest are kept.
+
+Each row
+  query, searched_at
+
+
+17. GET /playlists/public?limit=20
+Public playlists, newest update first. Private lists are not included.
+limit is 1 to 50. Default 20.
+
+Each playlist
+  id, user_id, name, description, image_url, is_public
+  owner_name, track_count, created_at, updated_at
+
+Open one with GET /playlists/{id} and its tracks with GET /playlists/{id}/tracks.
+
+
+18. POST /queue and POST /queue/next
+The queue is still 20 songs.
+A refill now prefers this user's likes, then genres they have actually listened to, then the same genre, then any other catalog song.
+A hidden song, a hidden artist, or a song they skipped twice is not added.
+source on each queued song is like, taste, genre, random, or seed.

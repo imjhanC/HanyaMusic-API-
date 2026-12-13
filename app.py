@@ -31,7 +31,7 @@ YTDLP_AUTO_UPDATE = os.getenv("YTDLP_AUTO_UPDATE", "0") == "1"
 MERGE_LOCK_TTL = 300
 
 # Import from SQLAuth
-from SQLAuth import router as auth_router, get_current_user
+from SQLAuth import router as auth_router, get_current_user, get_optional_user
 from SQLPlaylist import router as playlists_router
 
 # Classes 
@@ -41,26 +41,41 @@ from RequestDeduplicator import RequestDeduplicator
 from SearchHelper import SearchHelper
 from LastFM import LastFMClient
 from ITunesAPI import ITunes
-from SQLconn import get_db, engine
+from SQLconn import get_db, engine, SessionLocal
 from sqlalchemy.orm import Session
 from passlib.context import CryptContext
 import bcrypt as bcrypt_lib
 from jose import JWTError, jwt
 from datetime import timedelta
 
-# Rate limits are stored in Redis when available so all replicas share the same budget.
+# Shared across replicas when Redis is up. Keyed by the caller nginx recorded,
+# so the whole cluster does not share one bucket under nginx's container IP.
+RATE_LIMIT = os.getenv("RATE_LIMIT", "300/minute")
+
+def _client_ip(request: Request) -> str:
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    forwarded = (request.headers.get("x-forwarded-for") or "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return get_remote_address(request)
+
 def _make_limiter() -> Limiter:
     try:
         import redis as redis_lib
         client = redis_lib.Redis(host=REDIS_HOST, port=REDIS_PORT, socket_connect_timeout=1)
         client.ping()
         return Limiter(
-            key_func=get_remote_address,
-            default_limits=["60/minute"],
+            key_func=_client_ip,
+            default_limits=[RATE_LIMIT],
             storage_uri=f"redis://{REDIS_HOST}:{REDIS_PORT}",
         )
     except Exception:
-        return Limiter(key_func=get_remote_address, default_limits=["60/minute"])
+        return Limiter(key_func=_client_ip, default_limits=[RATE_LIMIT])
 
 limiter = _make_limiter()
 app = FastAPI(title="HanyaMusic Music Streaming API", version="3.0.0")
@@ -81,6 +96,14 @@ app.add_middleware(
 app.include_router(auth_router)
 # Include playlists router
 app.include_router(playlists_router)
+from RadioQueue import router as queue_router
+app.include_router(queue_router)
+from Listening import blocks_router, likes_router, plays_router, recommendations_router, searches_router
+app.include_router(plays_router)
+app.include_router(recommendations_router)
+app.include_router(likes_router)
+app.include_router(blocks_router)
+app.include_router(searches_router)
 
 _lyrics_path = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -93,15 +116,60 @@ _lyrics_module = importlib.util.module_from_spec(_lyrics_spec)
 _lyrics_spec.loader.exec_module(_lyrics_module)
 app.include_router(_lyrics_module.router)
 
+_rag_path = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "Songs RAG Service",
+    "songRag.py",
+)
+_rag_spec = importlib.util.spec_from_file_location("songRag", _rag_path)
+_rag_module = importlib.util.module_from_spec(_rag_spec)
+_rag_spec.loader.exec_module(_rag_module)
+song_rag = _rag_module.SongRag()
+
+_genre_path = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "Songs RAG Service",
+    "genreSearcher.py",
+)
+_genre_spec = importlib.util.spec_from_file_location("genreSearcher", _genre_path)
+_genre_module = importlib.util.module_from_spec(_genre_spec)
+_genre_spec.loader.exec_module(_genre_module)
+app.include_router(_genre_module.router)
+
 # Pydantic Models for music endpoints
+class AudioLyricLine(BaseModel):
+    start_ms: int
+    end_ms: Optional[int] = None
+    text: str
+
+class SongFeatures(BaseModel):
+    energy: Optional[float] = None
+    danceability: Optional[float] = None
+    valence: Optional[float] = None
+    tempo: Optional[float] = None
+    acousticness: Optional[float] = None
+    instrumentalness: Optional[float] = None
+    speechiness: Optional[float] = None
+    liveness: Optional[float] = None
+    loudness: Optional[float] = None
+
 class SearchResult(BaseModel):
     title: str
     thumbnail_url: str
     videoId: str
     uploader: str
+    artist: Optional[str] = None
     duration: str
     view_count: str
     url: str
+    song_name: Optional[str] = None
+    time_synced: Optional[bool] = None
+    lyrics: Optional[str] = None
+    lyric_lines: Optional[List[AudioLyricLine]] = None
+    genres: Optional[List[str]] = None
+    description: Optional[str] = None
+    album: Optional[str] = None
+    features: Optional[SongFeatures] = None
 
 class StreamResponse(BaseModel):
     stream_url: str
@@ -110,7 +178,17 @@ class StreamResponse(BaseModel):
     thumbnail_url: str
     format: str
     quality: str
+    artist: Optional[str] = None
+    song_name: Optional[str] = None
+    time_synced: Optional[bool] = None
+    lyrics: Optional[str] = None
+    lyric_lines: Optional[List[AudioLyricLine]] = None
+    genres: Optional[List[str]] = None
+    description: Optional[str] = None
+    album: Optional[str] = None
+    features: Optional[SongFeatures] = None
     cached: Optional[bool] = False
+    play_id: Optional[int] = None
 
 class VideoStreamResponse(BaseModel):
     video_url: str
@@ -672,18 +750,406 @@ async def root(request: Request):
     }
 
 
+def _lookup_lyrics(title: str, artist: str):
+    try:
+        return _lyrics_module.searcher.get_lyrics(title, artist)
+    except Exception as exc:
+        print(f"[LYRICS] lookup failed for '{title}' / '{artist}': {exc}")
+        return None
+
+
+async def _attach_lyrics(payload: dict) -> dict:
+    """Lyrics for the chosen studio track, using the performer parsed from the title."""
+    title = payload.get("title") or ""
+    artist = payload.get("artist") or payload.get("uploader") or ""
+    payload["time_synced"] = False
+    payload["lyrics"] = None
+    payload["lyric_lines"] = []
+    if not title or not artist:
+        return payload
+    loop = asyncio.get_running_loop()
+    lyrics = await loop.run_in_executor(None, _lookup_lyrics, title, artist)
+    if not lyrics:
+        return payload
+    payload["song_name"] = lyrics.get("song_name") or title
+    payload["artist"] = lyrics.get("artist") or artist
+    if "uploader" in payload:
+        payload["uploader"] = payload["artist"]
+    payload["time_synced"] = bool(lyrics.get("time_synced"))
+    payload["lyrics"] = lyrics.get("lyrics") or ""
+    payload["lyric_lines"] = lyrics.get("lines") or []
+    return payload
+
+
+def _duration_seconds(value) -> Optional[int]:
+    if isinstance(value, (int, float)):
+        return int(value)
+    text_value = str(value or "")
+    parts = text_value.split(":")
+    if not parts or not all(part.isdigit() for part in parts):
+        return None
+    numbers = [int(part) for part in parts]
+    if len(numbers) == 2:
+        return numbers[0] * 60 + numbers[1]
+    if len(numbers) == 3:
+        return numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
+    return None
+
+
+def _stored_song_metadata(items: list) -> None:
+    db = SessionLocal()
+    try:
+        song_rag.ensure_schema(db)
+        song_rag.apply_stored(db, items)
+    except Exception as exc:
+        print(f"[SONG RAG] Stored metadata lookup failed: {exc}")
+    finally:
+        db.close()
+
+
+def _store_song_metadata(payload: dict) -> dict:
+    title = payload.get("song_name") or payload.get("title") or ""
+    artist = payload.get("artist") or payload.get("uploader") or ""
+    if not title or not artist:
+        return {}
+    db = SessionLocal()
+    try:
+        view = song_rag.ensure_metadata(
+            db,
+            title=title,
+            artist=artist,
+            youtube_video_id=payload.get("videoId"),
+            duration_seconds=_duration_seconds(payload.get("duration")),
+            cover_url=payload.get("thumbnail_url"),
+        )
+        return song_rag.public_fields(view)
+    except Exception as exc:
+        db.rollback()
+        print(f"[SONG RAG] Metadata lookup failed for '{title}' / '{artist}': {exc}")
+        return {}
+    finally:
+        db.close()
+
+
+async def _attach_metadata(payload: dict) -> dict:
+    if payload.get("genres") and payload.get("features"):
+        return payload
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _apply_saved_metadata, payload)
+    return payload
+
+
+_metadata_executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="song-info")
+
+
+def _remember_search(current_user, query: str) -> None:
+    """Save a signed-in search without holding the result list."""
+    if current_user is None:
+        return
+    from Listening import record_search
+    asyncio.get_running_loop().run_in_executor(
+        None, record_search, int(current_user.id), query.strip()
+    )
+
+
+def _release_search_task(task: asyncio.Task) -> None:
+    """Stop waiting on a search that the response will not use."""
+    def _consume(finished: asyncio.Task) -> None:
+        if finished.cancelled():
+            return
+        finished.exception()
+
+    if task.done():
+        _consume(task)
+        return
+    task.cancel()
+    task.add_done_callback(_consume)
+
+
+def _apply_saved_metadata(item: dict) -> None:
+    fields = _store_song_metadata(item)
+    if not fields:
+        return
+    for key in ("genres", "description", "album", "features"):
+        value = fields.get(key)
+        if value:
+            item[key] = value
+
+
+def _ensure_song_genre(item: dict) -> None:
+    """Genre only. Audio features stay off this path so search is not waiting on them."""
+    title = item.get("title") or ""
+    artist = item.get("artist") or item.get("uploader") or ""
+    if not title or not artist:
+        return
+    db = SessionLocal()
+    try:
+        genres = song_rag.ensure_genre(
+            db,
+            title,
+            artist,
+            youtube_video_id=item.get("videoId"),
+            duration_seconds=_duration_seconds(item.get("duration")),
+            cover_url=item.get("thumbnail_url"),
+            preset=item.get("genres"),
+        )
+        if genres:
+            item["genres"] = genres
+    except Exception as exc:
+        db.rollback()
+        print(f"[SONG RAG] Genre lookup failed for '{title}' / '{artist}': {exc}")
+    finally:
+        db.close()
+
+
+def _fill_song_info(items: list, timeout: float = 12) -> None:
+    """Look up genre and audio features. Callers decide how long the response waits."""
+    missing = [
+        item for item in items
+        if item.get("videoId") and (not item.get("genres") or not item.get("features"))
+    ]
+    if not missing:
+        return
+    futures = [_metadata_executor.submit(_apply_saved_metadata, item) for item in missing]
+    concurrent.futures.wait(futures, timeout=timeout)
+
+
+def _finish_quietly(future) -> None:
+    if future.cancelled():
+        return
+    try:
+        exc = future.exception()
+    except asyncio.CancelledError:
+        return
+    if exc:
+        print(f"[SONG RAG] Genre task failed: {exc}")
+
+
+_CATALOG_KEYS = ("genres", "description", "album", "features")
+
+
+def _copy_catalog_fields(source: dict, dest: dict) -> None:
+    for key in _CATALOG_KEYS:
+        if source.get(key):
+            dest[key] = source[key]
+
+
+async def _enrich_result(item: dict, lyrics_task: Optional[asyncio.Task] = None, wait: float = 1.2) -> dict:
+    """Keep a short budget for lyrics. Genre is attached on its own, without the feature lookup."""
+    pending = set()
+    if lyrics_task is not None:
+        pending.add(lyrics_task)
+    if pending:
+        await asyncio.wait(pending, timeout=wait)
+    if lyrics_task is not None and lyrics_task.done() and not lyrics_task.cancelled():
+        try:
+            lyrics = lyrics_task.result()
+        except Exception as exc:
+            print(f"[LYRICS] lookup failed: {exc}")
+            lyrics = None
+        if lyrics:
+            for key in ("song_name", "artist", "time_synced", "lyrics", "lyric_lines"):
+                if key == "artist" and item.get("artist"):
+                    continue
+                if lyrics.get(key) not in (None, "", []):
+                    item[key] = lyrics[key]
+            if lyrics.get("artist") and not item.get("artist"):
+                item["uploader"] = lyrics["artist"]
+    elif lyrics_task is not None and not lyrics_task.done():
+        lyrics_task.add_done_callback(_finish_quietly)
+    return item
+
+
 @app.get("/search", response_model=List[SearchResult])
 async def search_music(
     request: Request,
     query: str = Query(..., alias="q", description="Search query for music"),
-    limit: Optional[int] = Query(None, description="Limit number of results")
+    limit: Optional[int] = Query(None, description="Limit number of results"),
+    current_user=Depends(get_optional_user),
 ):
     if not query or len(query.strip()) < 2:
         raise HTTPException(status_code=400, detail="Query must be at least 2 characters")
     try:
-        results, from_cache = await cached_search(query, limit)
-        print(f"[SEARCH] {len(results)} results {'(cached)' if from_cache else '(fresh)'}")
-        return results or []
+        strict_count = 10
+        related_count = 20
+        if limit is not None:
+            if limit <= strict_count:
+                strict_count = max(limit, 0)
+                related_count = 0
+            else:
+                related_count = min(related_count, limit - strict_count)
+        pool = max(strict_count + related_count + (10 if related_count else 0), 1)
+        ready_key = create_cache_key(
+            "search_ready", query.strip().casefold(), strict_count, related_count, "studio-all"
+        )
+        ready = search_cache.get(ready_key)
+        if ready:
+            print(f"[SEARCH] {len(ready)} results (ready)")
+            _remember_search(current_user, query)
+            return ready
+        loop = asyncio.get_running_loop()
+        raw_key = create_cache_key("search_direct", query.strip().casefold(), pool, "studio-all")
+        raw_results = search_cache.get(raw_key) or []
+        genre_future = None
+        lyrics_task = None
+        early_top = None
+        artist_query = False
+        studio_page = []
+        if not raw_results:
+            try:
+                page, token = await loop.run_in_executor(
+                    search_executor, SearchHelper.youtube_search_page, query.strip(), ""
+                )
+            except Exception as exc:
+                print(f"[SEARCH] Direct lookup failed for '{query}': {exc}")
+                page, token = [], ""
+            raw_results = list(page or [])
+            artist_query = SearchHelper.query_is_artist(query, raw_results)
+            early = SearchHelper.audio_search_results(
+                raw_results, query, artist_query=artist_query
+            ) if raw_results else []
+            studio_task = None
+            if artist_query or len(early) < strict_count:
+                studio_task = loop.run_in_executor(
+                    search_executor,
+                    SearchHelper.youtube_search_page,
+                    f"{query.strip()} official audio",
+                    "",
+                )
+            elif early:
+                early_top = dict(early[0])
+                lyrics_task = asyncio.create_task(_attach_lyrics(dict(early_top)))
+                genre_future = loop.run_in_executor(None, _ensure_song_genre, early_top)
+            if token and len(raw_results) < pool:
+                try:
+                    more, _next = await loop.run_in_executor(
+                        search_executor, SearchHelper.youtube_search_page, query.strip(), token
+                    )
+                except Exception as exc:
+                    print(f"[SEARCH] Next page failed for '{query}': {exc}")
+                    more = []
+                seen_ids = {item.get("videoId") for item in raw_results}
+                for item in more or []:
+                    video_id = item.get("videoId")
+                    if video_id and video_id not in seen_ids:
+                        seen_ids.add(video_id)
+                        raw_results.append(item)
+            if len(raw_results) < 8:
+                extra, _cached = await cached_search(query, pool)
+                seen_ids = {item.get("videoId") for item in raw_results}
+                for item in extra or []:
+                    video_id = item.get("videoId")
+                    if video_id and video_id not in seen_ids:
+                        seen_ids.add(video_id)
+                        raw_results.append(item)
+            if studio_task is not None:
+                try:
+                    studio_page, _studio_token = await studio_task
+                except Exception as exc:
+                    print(f"[SEARCH] Artist audio lookup failed for '{query}': {exc}")
+                    studio_page = []
+            if raw_results:
+                search_cache.set(raw_key, raw_results[:pool], ttl_minutes=15)
+        else:
+            artist_query = SearchHelper.query_is_artist(query, raw_results)
+            direct_ranked = SearchHelper.audio_search_results(
+                raw_results, query, artist_query=artist_query
+            )
+            if artist_query or len(direct_ranked) < strict_count:
+                try:
+                    studio_page, _studio_token = await loop.run_in_executor(
+                        search_executor,
+                        SearchHelper.youtube_search_page,
+                        f"{query.strip()} official audio",
+                        "",
+                    )
+                except Exception as exc:
+                    print(f"[SEARCH] Artist audio lookup failed for '{query}': {exc}")
+                    studio_page = []
+        audio_results = SearchHelper.audio_search_results(
+            raw_results, query, artist_query=artist_query
+        )
+        if studio_page:
+            studio_ranked = SearchHelper.audio_search_results(
+                studio_page, query, artist_query=artist_query
+            )
+            if artist_query:
+                picked = SearchHelper.prefer_artist_songs(studio_ranked, audio_results, query)
+            else:
+                picked = SearchHelper.prefer_song_takes(studio_ranked, audio_results, query)
+            if picked:
+                audio_results = picked
+        if not audio_results:
+            official, _cached = await cached_search(f"{query} official audio", 8)
+            seen_ids = {item.get("videoId") for item in raw_results}
+            for item in official or []:
+                video_id = item.get("videoId")
+                if video_id and video_id not in seen_ids:
+                    seen_ids.add(video_id)
+                    raw_results.append(item)
+            audio_results = SearchHelper.audio_search_results(
+                raw_results, query, artist_query=artist_query
+            )
+        strict_results = audio_results[:strict_count]
+        related_results = []
+        if related_count:
+            strict_ids = [item.get("videoId") for item in audio_results]
+            related_results = SearchHelper.related_search_results(
+                raw_results, query, exclude_ids=strict_ids
+            )
+            if len(related_results) < related_count:
+                seen_related = {item.get("videoId") for item in related_results}
+                for item in audio_results[strict_count:]:
+                    video_id = item.get("videoId")
+                    if not video_id or video_id in seen_related:
+                        continue
+                    related_results.append(item)
+                    if len(related_results) >= related_count:
+                        break
+            related_results = related_results[:related_count]
+        audio_results = strict_results + related_results
+        if audio_results:
+            await loop.run_in_executor(None, _stored_song_metadata, audio_results)
+            top = audio_results[0]
+            same_top = bool(early_top and early_top.get("videoId") == top.get("videoId"))
+            if not same_top:
+                if lyrics_task is not None:
+                    _release_search_task(lyrics_task)
+                lyrics_task = asyncio.create_task(_attach_lyrics(dict(top)))
+                if not top.get("genres"):
+                    genre_future = loop.run_in_executor(None, _ensure_song_genre, top)
+            elif not top.get("genres") and genre_future is None:
+                genre_future = loop.run_in_executor(None, _ensure_song_genre, top)
+            pending = set()
+            if genre_future is not None and not genre_future.done():
+                pending.add(genre_future)
+            if lyrics_task is not None and not lyrics_task.done():
+                pending.add(lyrics_task)
+            if pending:
+                await asyncio.wait(pending, timeout=1.2)
+            if same_top and early_top and early_top.get("genres") and not top.get("genres"):
+                top["genres"] = early_top["genres"]
+            if genre_future is not None:
+                if genre_future.done():
+                    _finish_quietly(genre_future)
+                else:
+                    genre_future.add_done_callback(_finish_quietly)
+            if lyrics_task is not None:
+                audio_results[0] = await _enrich_result(top, lyrics_task, wait=0)
+            for item in audio_results[1:6]:
+                if not item.get("genres"):
+                    loop.run_in_executor(None, _ensure_song_genre, item).add_done_callback(_finish_quietly)
+        print(f"[SEARCH] {len(strict_results)} studio, {len(related_results)} related")
+        snapshot = [
+            {key: value for key, value in item.items() if not str(key).startswith("_")}
+            for item in audio_results
+        ]
+        genre_settled = genre_future is None or genre_future.done()
+        top_has_genre = bool(snapshot and snapshot[0].get("genres"))
+        if snapshot and (top_has_genre or genre_settled):
+            search_cache.set(ready_key, snapshot, ttl_minutes=15)
+        _remember_search(current_user, query)
+        return snapshot
     except Exception as e:
         print(f"[SEARCH] Error during search for '{query}': {e}")
         raise HTTPException(status_code=500, detail="Search failed")
@@ -700,26 +1166,66 @@ async def search_exact_music(
     if not artist or len(artist.strip()) < 2:
         raise HTTPException(status_code=400, detail="Artist name must be at least 2 characters")
 
+    lyrics_task = asyncio.create_task(_attach_lyrics({"title": song_title, "artist": artist}))
+    genre_future = asyncio.get_running_loop().run_in_executor(
+        None, lambda: song_rag.lookup_genres(song_title, artist, quick=True)
+    )
     try:
         combined_query = f"{song_title} {artist}"
         queries = [
             f"{combined_query} official audio",
-            f"{combined_query} audio",
             combined_query,
             f"{combined_query} topic",
         ]
-        chosen = None
-        for query in queries:
-            results, _ = await cached_search(query, limit=8)
-            chosen = SearchHelper.pick_studio_audio(results or [])
-            if chosen:
-                print(f"[SEARCH-EXACT] Studio audio via '{query}': {chosen.get('title')}")
-                break
+        batches = await asyncio.gather(*(cached_search(query, limit=8) for query in queries))
+        found = []
+        for results, _cached in batches:
+            found.extend(results or [])
+        chosen = SearchHelper.pick_studio_audio(found, song_title, artist)
         if not chosen:
+            _release_search_task(lyrics_task)
             raise HTTPException(status_code=404, detail="No studio audio match found")
 
         video_id = chosen["videoId"]
         stream_result, stream_from_cache = await cached_audio_stream(video_id)
+        if isinstance(stream_result, dict):
+            stream_result["title"] = chosen.get("title") or stream_result.get("title")
+            stream_result["artist"] = chosen.get("artist") or artist
+            stream_result["videoId"] = video_id
+            await asyncio.get_running_loop().run_in_executor(
+                None, _stored_song_metadata, [stream_result]
+            )
+            if not stream_result.get("genres"):
+                if not genre_future.done():
+                    await asyncio.wait({genre_future}, timeout=0.4)
+                genres = []
+                if genre_future.done():
+                    try:
+                        genres = genre_future.result() or []
+                    except Exception as exc:
+                        print(f"[SONG RAG] Genre lookup failed for '{song_title}' / '{artist}': {exc}")
+                        genres = []
+                    _finish_quietly(genre_future)
+                else:
+                    genre_future.add_done_callback(_finish_quietly)
+                if genres:
+                    stream_result["genres"] = genres
+                    asyncio.get_running_loop().run_in_executor(
+                        None,
+                        _ensure_song_genre,
+                        {
+                            "title": chosen.get("title") or song_title,
+                            "artist": chosen.get("artist") or artist,
+                            "videoId": video_id,
+                            "thumbnail_url": stream_result.get("thumbnail_url"),
+                            "duration": stream_result.get("duration"),
+                            "genres": genres,
+                        },
+                    )
+            stream_result = await _enrich_result(stream_result, lyrics_task, wait=0.6)
+            await _attach_played_features(video_id, stream_result)
+        else:
+            _release_search_task(lyrics_task)
         return stream_result
 
     except HTTPException:
@@ -759,6 +1265,7 @@ def _music_video_fallback(song_title: str, artist: str, thumbnail_url: str, mobi
 
 
 async def _search_mv_video_id(song_title: str, artist: str) -> Optional[str]:
+    """Try every music-video query at once, and keep the same priority order."""
     combined_query = f"{song_title} {artist}"
     search_terms = [
         f"{combined_query} official music video",
@@ -770,13 +1277,38 @@ async def _search_mv_video_id(song_title: str, artist: str) -> Optional[str]:
         f"{combined_query} official video",
         f"{combined_query} audio",
     ]
-    for search_term in search_terms:
-        results, _ = await cached_search(search_term, limit=3)
-        if results:
-            video_id = results[0]["videoId"]
-            print(f"[SEARCH-EXACTMV] Match via '{search_term}': {video_id}")
-            return video_id
-    return None
+    tasks = [asyncio.create_task(cached_search(term, limit=3)) for term in search_terms]
+    pending = set(tasks)
+    finished = {}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    try:
+        while pending and loop.time() < deadline:
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=deadline - loop.time(),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                try:
+                    finished[task] = task.result()
+                except Exception:
+                    finished[task] = ([], False)
+            for task, term in zip(tasks, search_terms):
+                if task not in finished:
+                    break
+                results, _cached = finished[task]
+                if results:
+                    video_id = results[0]["videoId"]
+                    print(f"[SEARCH-EXACTMV] Match via '{term}': {video_id}")
+                    return video_id
+            else:
+                return None
+        return None
+    finally:
+        for task in tasks:
+            if not task.done():
+                _release_search_task(task)
 
 
 @app.get("/search/exactwithMV", response_model=VideoStreamResponse)
@@ -982,13 +1514,222 @@ async def search_exact_music_with_mv_mobile(
 
     return stream_meta
 
+def _play_title_and_artist(payload: dict) -> tuple:
+    title = (payload.get("song_name") or payload.get("title") or "").strip()
+    artist = (payload.get("artist") or "").strip()
+    if not artist:
+        artist = SearchHelper.artist_from_result(title, payload.get("uploader") or "")
+    if not artist and " - " in title:
+        left, right = title.split(" - ", 1)
+        artist = left.strip()
+        title = right.strip()
+    return title, artist
+
+
+async def _track_metadata(payload: dict) -> None:
+    await asyncio.get_running_loop().run_in_executor(None, _store_song_metadata, payload)
+
+
+async def _track_metadata_many(payloads: list) -> None:
+    """Save genre and audio features for songs that have not been played yet."""
+    loop = asyncio.get_running_loop()
+    for payload in payloads:
+        await loop.run_in_executor(None, _store_song_metadata, payload)
+
+
+def _record_played_song(video_id: str, payload: dict) -> dict:
+    title, artist = _play_title_and_artist(payload)
+    if not title or not artist:
+        print(f"[SONG RAG] Play not stored for {video_id}: missing title or artist")
+        return {}
+    db = SessionLocal()
+    try:
+        view = song_rag.record_play(
+            db,
+            title=title,
+            artist=artist,
+            youtube_video_id=video_id,
+            duration_seconds=_duration_seconds(payload.get("duration")),
+            cover_url=payload.get("thumbnail_url"),
+        )
+        fields = song_rag.public_fields(view)
+        features = fields.get("features") or {}
+        print(
+            f"[SONG RAG] Song metadata stored {video_id}: genres={fields.get('genres')} "
+            f"energy={features.get('energy') if features else None} "
+            f"danceability={features.get('danceability') if features else None} "
+            f"bpm={features.get('tempo') if features else None}"
+        )
+        return fields
+    except Exception as exc:
+        db.rollback()
+        print(f"[SONG RAG] Play store failed for {video_id}: {exc}")
+        return {}
+    finally:
+        db.close()
+
+
+def _has_music_features(features) -> bool:
+    if not features:
+        return False
+    return any(features.get(name) is not None for name in ("energy", "danceability", "valence", "tempo"))
+
+
+def _features_complete(features) -> bool:
+    """A playable reading has the measures the player shows, not only tempo."""
+    if not features:
+        return False
+    return all(features.get(name) is not None for name in (
+        "energy", "danceability", "valence", "tempo", "acousticness",
+        "instrumentalness", "speechiness", "liveness", "loudness",
+    ))
+
+
+def _merge_feature_readings(current, incoming) -> dict:
+    current = current or {}
+    incoming = incoming or {}
+    return {
+        name: current.get(name) if current.get(name) is not None else incoming.get(name)
+        for name in song_rag.FEATURE_FIELDS
+    }
+
+
+def _measure_and_store(video_id: str, payload: dict) -> dict:
+    """Read tempo and energy from the audio when the catalog has no reading."""
+    features = song_rag._measure_url(payload.get("stream_url") or "", payload.get("headers"))
+    if not song_rag._saved_features(features):
+        return {}
+    db = SessionLocal()
+    try:
+        fields = song_rag.save_video_features(db, video_id, features)
+    except Exception as exc:
+        db.rollback()
+        print(f"[SONG RAG] Measured features were not stored for {video_id}: {exc}")
+        fields = {}
+    finally:
+        db.close()
+    if _has_music_features((fields or {}).get("features")):
+        return fields
+    return {"features": {name: features.get(name) for name in song_rag.FEATURE_FIELDS}}
+
+
+def _copy_played_fields(result: dict, fields: dict) -> None:
+    for key in _CATALOG_KEYS:
+        if fields.get(key):
+            result[key] = fields[key]
+
+
+_background_features = set()
+
+
+def _persist_measured(video_id: str, features: dict) -> None:
+    """Save an audio reading once the song row exists. Catalog values already stored stay put."""
+    if not video_id or not _has_music_features(features):
+        return
+    db = SessionLocal()
+    try:
+        song_rag.save_video_features(db, video_id, features)
+    except Exception as exc:
+        db.rollback()
+        print(f"[SONG RAG] Measured features were not stored for {video_id}: {exc}")
+    finally:
+        db.close()
+
+
+def _keep_feature_task(task: asyncio.Future, video_id: str = "", features: dict = None) -> None:
+    """Let a catalog lookup finish after the play response has already gone out."""
+    _background_features.add(task)
+
+    def _finish(done: asyncio.Future) -> None:
+        _background_features.discard(done)
+        try:
+            done.result()
+        except Exception as exc:
+            print(f"[SONG RAG] Feature lookup failed: {exc}")
+        if features:
+            _persist_measured(video_id, features)
+
+    task.add_done_callback(_finish)
+
+
+async def _attach_played_features(video_id: str, result: dict) -> None:
+    """The stream response is what the player reads. The full reading is ready before it is sent."""
+    if _features_complete(result.get("features")):
+        return
+    loop = asyncio.get_running_loop()
+    catalog_task = loop.run_in_executor(None, _record_played_song, video_id, dict(result))
+    measure_task = loop.run_in_executor(None, _measure_and_store, video_id, dict(result))
+
+    def _fields(task: asyncio.Future):
+        try:
+            return task.result()
+        except Exception as exc:
+            print(f"[SONG RAG] Feature lookup failed for {video_id}: {exc}")
+            return None
+
+    done, _pending = await asyncio.wait(
+        {catalog_task, measure_task}, timeout=8, return_when=asyncio.FIRST_COMPLETED
+    )
+    catalog_fields = _fields(catalog_task) if catalog_task in done else None
+    measured = _fields(measure_task) if measure_task in done else None
+    if not _has_music_features((catalog_fields or {}).get("features")) and not catalog_task.done():
+        try:
+            catalog_fields = await asyncio.wait_for(asyncio.shield(catalog_task), timeout=2)
+        except asyncio.TimeoutError:
+            catalog_fields = None
+    if not measured and not measure_task.done():
+        try:
+            measured = await asyncio.wait_for(asyncio.shield(measure_task), timeout=8)
+        except asyncio.TimeoutError:
+            print(f"[SONG RAG] Audio measure still running for {video_id}")
+            measured = None
+    catalog_features = (catalog_fields or {}).get("features") or {}
+    measured_features = (measured or {}).get("features") or {}
+    if _features_complete(catalog_features):
+        _copy_played_fields(result, catalog_fields)
+    elif measured_features or catalog_features:
+        merged = _merge_feature_readings(result.get("features"), catalog_features)
+        result["features"] = _merge_feature_readings(merged, measured_features)
+    if measured_features and not _features_complete(catalog_features):
+        if catalog_task.done():
+            _persist_measured(video_id, measured_features)
+        else:
+            _keep_feature_task(catalog_task, video_id, measured_features)
+    if not measure_task.done():
+        _keep_feature_task(measure_task)
+
+
 @app.get("/stream/{video_id}", response_model=StreamResponse)
-async def get_stream(request: Request, video_id: str):
-    """Get MP3 audio streaming URL."""
+async def get_stream(
+    request: Request,
+    video_id: str,
+    current_user=Depends(get_optional_user),
+):
+    """Get MP3 audio streaming URL and include genre, energy, danceability, and BPM."""
     if not video_id:
         raise HTTPException(status_code=400, detail="Video ID is required")
     try:
         result, from_cache = await cached_audio_stream(video_id)
+        if isinstance(result, dict):
+            result["videoId"] = video_id
+            await asyncio.get_running_loop().run_in_executor(
+                None, _stored_song_metadata, [result]
+            )
+            await _attach_played_features(video_id, result)
+            if current_user is not None:
+                from Listening import begin_listen
+                play_id = await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    begin_listen,
+                    int(current_user.id),
+                    video_id,
+                    result.get("song_name") or result.get("title") or "",
+                    result.get("artist") or "",
+                    result.get("duration"),
+                    result.get("thumbnail_url"),
+                )
+                if play_id:
+                    result["play_id"] = play_id
         print(f"[AUDIO] {'cached' if from_cache else 'fresh'} MP3 for {video_id}")
         return result
     except HTTPException:

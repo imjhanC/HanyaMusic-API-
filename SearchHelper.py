@@ -2,6 +2,7 @@ import yt_dlp
 import threading
 import os
 import re
+import time
 import uuid
 import subprocess
 import tempfile
@@ -96,6 +97,9 @@ class SearchHelper:
         r"\ben\s+vivo\b|\bao\s+vivo\b|\bdal\s+vivo\b|\ben\s+concert\b|"
         r"\bconcert\b|\bconcierto\b|\bfan\s*cams?\b|\bfancams?\b|"
         r"\bdance\s+practice\b|\bdance\s+ver(?:sion)?\b|\bstage\s+mix\b|"
+        r"\bperformance\s+video\b|\bfull\s+performance\b|"
+        r"\bsped\s*up\b|\bnightcore\b|\bslowed\b|\breverb\b|\b8d\b|"
+        r"\bcover\b|\bremix\b|\binstrumental\b|\bkaraoke\b|"
         r"뮤직비디오|뮤비|직캠|무대|라이브|공연|"
         r"ミュージックビデオ|ライブ|"
         r"音乐视频|官方\s*MV|现场版|現場版|演唱会|演唱會|直播|"
@@ -143,22 +147,683 @@ class SearchHelper:
         return 4
 
     @classmethod
-    def pick_studio_audio(cls, results: List[Dict]) -> Optional[Dict]:
+    def pick_studio_audio(
+        cls,
+        results: List[Dict],
+        song_title: str = "",
+        artist: str = "",
+    ) -> Optional[Dict]:
+        ranked = cls.rank_audio(results, song_title=song_title, artist=artist)
+        if not ranked:
+            return None
+        return ranked[0]
+
+    _AUDIO_NOISE_GROUP = re.compile(r"\s*[\(\[\{（【][^)\]\}）】]{0,80}[\)\]\}）】]")
+    _AUDIO_NOISE = re.compile(
+        r"official|audio|lyric|lyrics|mv|m\s*/\s*v|hd|4k|visualizer|karaoke|"
+        r"music\s*video|오디오|音源|가사|歌词|歌詞|letra|paroles",
+        re.IGNORECASE,
+    )
+    _HANGUL_OR_CJK = re.compile(r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF\u3040-\u30FF\u4E00-\u9FFF]")
+
+    _LOOSE_EXTRA = re.compile(
+        r"\b(?:\d+\s*hours?|hours?|playlist|compilation|mashup|tutorial|react(?:ing|ion)?|"
+        r"interview|podcast|explained|karaoke|loop|extended|greatest\s+hits|lyrics?)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def rank_audio(
+        cls,
+        results: List[Dict],
+        query: str = "",
+        song_title: str = "",
+        artist: str = "",
+        artist_query: bool = False,
+    ) -> List[Dict]:
+        """The studio recording of this song first. Loops, talk, and lyric uploads sink."""
         ranked = []
-        for item in results or []:
+        asked = query or f"{song_title} {artist}"
+        for index, item in enumerate(results or []):
             title = item.get("title") or ""
             uploader = item.get("uploader") or ""
             if not cls.is_studio_audio(title, uploader):
                 continue
-            ranked.append((cls._audio_rank(title, uploader), item))
+            performer = cls.artist_from_result(title, uploader)
+            if artist_query:
+                named = cls._matching_side(title, asked)
+                if named:
+                    performer = named
+            elif performer.casefold() == (uploader or "").strip().casefold():
+                named = cls._artist_beside_title(title, asked, uploader)
+                if named:
+                    performer = named
+            performer = cls._strip_index(performer)
+            song = cls._strip_index(cls._song_title(title, performer))
+            if " / " in song:
+                head = song.split(" / ", 1)[0].strip()
+                if head and cls._covers(head, cls._query_tokens(asked)):
+                    song = head
+            if " | " in song:
+                head = song.split(" | ", 1)[0].strip()
+                if len(cls._loose(head)) >= 2:
+                    song = head
+            song = re.sub(r"(?:\s+#\w+)+$", "", song).strip()
+            wanted_title = cls.clean_audio_title(song_title) if song_title else ""
+            if wanted_title and not cls._text_has(title, wanted_title):
+                continue
+            if artist and not cls._text_has(f"{title} {performer}", artist):
+                continue
+            rank = cls._audio_rank(title, uploader)
+            missing, length_bucket, extra = cls._match_score(
+                query, title, song, performer or uploader, item.get("duration")
+            )
+            named_artist = 1 if artist and not cls._text_has(performer or "", artist) else 0
+            ranked.append((
+                missing,
+                named_artist,
+                0 if rank <= 1 else 1,
+                length_bucket,
+                extra,
+                rank,
+                index,
+                {
+                    **item,
+                    "title": song,
+                    "uploader": performer or uploader,
+                    "artist": performer or uploader,
+                    "_audio_rank": rank,
+                },
+            ))
         if not ranked:
+            return []
+        best_missing = min(row[0] for row in ranked)
+        if best_missing == 0:
+            ranked = [row for row in ranked if row[0] == 0]
+        songs = [row for row in ranked if row[3] == 0 and row[4] < 3]
+        if songs and not artist_query:
+            ranked = songs
+        ranked.sort()
+        return [row[-1] for row in ranked]
+
+    @classmethod
+    def _match_score(cls, query: str, raw_title: str, song: str, performer: str, duration) -> tuple:
+        stop = {"official", "audio", "topic", "the", "by", "mv", "song", "ft", "feat"}
+        tokens = [token for token in cls._loose(query).split() if token not in stop and len(token) > 1]
+        hay = set(cls._loose(f"{raw_title} {performer}").split())
+        missing = sum(1 for token in tokens if token not in hay) if tokens else 0
+        title_words = [word for word in cls._loose(song).split() if word not in stop]
+        query_words = set(tokens)
+        extra = sum(1 for word in title_words if word not in query_words)
+        asked = cls._loose(query)
+        for junk in cls._LOOSE_EXTRA.findall(raw_title or ""):
+            if cls._loose(junk) not in asked:
+                extra += 3
+        seconds = cls._duration_seconds(duration)
+        if seconds is None or 90 <= seconds <= 480:
+            bucket = 0
+        elif seconds <= 900:
+            bucket = 1
+        else:
+            bucket = 2
+        return missing, bucket, extra
+
+    @staticmethod
+    def _duration_seconds(value) -> Optional[int]:
+        if isinstance(value, (int, float)) and value > 0:
+            return int(value)
+        parts = str(value or "").split(":")
+        if not parts or not all(part.isdigit() for part in parts):
             return None
-        ranked.sort(key=lambda pair: pair[0])
-        return ranked[0][1]
+        numbers = [int(part) for part in parts]
+        if len(numbers) == 2:
+            return numbers[0] * 60 + numbers[1]
+        if len(numbers) == 3:
+            return numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
+        return None
+
+    _WRAPPED_QUOTE = re.compile(
+        r"^(?P<pre>.*?)(?:^|(?<=\s)|(?<=[\(\[（|]))['\"“‘「『](?P<body>[^'\"”’」』]{1,80})['\"”’」』]"
+    )
+
+    @classmethod
+    def _wrapped_quote(cls, title: str) -> Optional[tuple]:
+        """A real quoted title. An apostrophe inside God's Plan is not a quote."""
+        match = cls._WRAPPED_QUOTE.search(title or "")
+        if not match:
+            return None
+        return (match.group("pre") or "").strip(), (match.group("body") or "").strip()
+
+    @classmethod
+    def _strip_index(cls, value: str) -> str:
+        return re.sub(r"^\d+\s*[.)]\s*", "", value or "").strip()
+
+    @classmethod
+    def _song_title(cls, title: str, artist: str) -> str:
+        cleaned = cls.clean_audio_title(title)
+        quoted = cls._wrapped_quote(cleaned)
+        if quoted and quoted[1]:
+            inner = cls.clean_audio_title(quoted[1]).strip(" -")
+            if inner and cls._loose(inner) != cls._loose(artist):
+                return inner
+        artist_key = cls._loose(artist).replace(" ", "")
+        if " - " in cleaned and len(artist_key) >= 3:
+            left, right = [part.strip() for part in cleaned.split(" - ", 1)]
+            left_key = cls._loose(left).replace(" ", "")
+            right_key = cls._loose(right).replace(" ", "")
+            if left_key and (left_key in artist_key or artist_key in left_key):
+                return right or cleaned
+            if right_key and (right_key in artist_key or artist_key in right_key):
+                return left or cleaned
+        if artist and re.match(rf"{re.escape(artist)}\s*[-–—|:]\s*\S", cleaned, flags=re.IGNORECASE):
+            rest = re.sub(rf"^{re.escape(artist)}\s*[-–—|:]\s*", "", cleaned, flags=re.IGNORECASE).strip()
+            if rest:
+                return rest
+        return cleaned
+
+    @classmethod
+    def audio_search_results(cls, results: List[Dict], query: str = "", artist_query: bool = False) -> List[Dict]:
+        """Studio-audio hits only, best match first, with the performer instead of the YouTube channel."""
+        return cls.rank_audio(results, query=query, artist_query=artist_query)
+
+    _QUERY_STOP = {"official", "audio", "topic", "the", "by", "mv", "song", "ft", "feat"}
+
+    @classmethod
+    def _query_tokens(cls, query: str) -> List[str]:
+        return [
+            token for token in cls._loose(query).split()
+            if token not in cls._QUERY_STOP and len(token) > 1
+        ]
+
+    @classmethod
+    def _same_credit(cls, side: str, channel: str) -> bool:
+        """The channel names this side. A short name does not match inside a longer word."""
+        side_words = [word for word in cls._loose(side).split() if len(word) > 1]
+        channel_words = [
+            word for word in cls._loose(channel).split()
+            if len(word) > 1 and word not in {"the", "official"}
+        ]
+        if not side_words or not channel_words:
+            return False
+        if all(word in side_words for word in channel_words):
+            return True
+        if len("".join(channel_words)) >= 4:
+            side_key = "".join(side_words)
+            channel_key = "".join(channel_words)
+            return side_key in channel_key or channel_key in side_key
+        return False
+
+    @classmethod
+    def _covers(cls, text: str, tokens: List[str]) -> bool:
+        """Whole words. A short name such as IVE does not match inside 'live'."""
+        if not tokens:
+            return False
+        words = cls._loose(text).split()
+        word_set = set(words)
+        if all(token in word_set for token in tokens):
+            return True
+        compact = "".join(words)
+        if len(tokens) >= 2 and "".join(tokens) in compact:
+            return True
+        if len(tokens) == 1 and len(tokens[0]) >= 4 and tokens[0] in compact:
+            return True
+        return False
+
+    @classmethod
+    def _written_performer(cls, title: str) -> str:
+        """Artist written in the title, before the channel name is considered."""
+        quoted = cls._wrapped_quote(title or "")
+        if quoted and quoted[0]:
+            name = cls._latin_name(quoted[0])
+            if name and cls._name_side(name):
+                return name
+        if " - " in (title or ""):
+            left = cls._strip_index(cls.clean_audio_title(title.split(" - ", 1)[0])).strip()
+            if cls._name_side(left):
+                return left
+        return ""
+
+    @classmethod
+    def _latin_name(cls, value: str) -> str:
+        prefix = re.sub(r"\s*[\(\[][^)\]]*[\)\]]", " ", value or "").strip()
+        latin = []
+        for token in prefix.split():
+            if cls._HANGUL_OR_CJK.search(token):
+                break
+            latin.append(token)
+        return " ".join(latin) or prefix
+
+    @classmethod
+    def query_is_artist(cls, query: str, results: List[Dict]) -> bool:
+        """True when the query is the performer and the song title changes from video to video."""
+        tokens = cls._query_tokens(query)
+        if not tokens or len(tokens) > 4:
+            return False
+        artist_hits = 0
+        song_hits = 0
+        for item in results or []:
+            title = item.get("title") or ""
+            performer = cls._written_performer(title) or cls.artist_from_result(title, item.get("uploader") or "")
+            song = cls._song_title(title, performer)
+            performer_hit = cls._covers(performer, tokens)
+            song_hit = cls._covers(song, tokens)
+            if performer_hit and not song_hit:
+                artist_hits += 1
+            elif song_hit or (cls._covers(title, tokens) and not performer_hit):
+                song_hits += 1
+        return artist_hits >= 3 and artist_hits > song_hits
+
+    @classmethod
+    def _matching_side(cls, title: str, query: str) -> str:
+        """The side of the title that is the artist the user typed."""
+        tokens = cls._query_tokens(query)
+        if not tokens:
+            return ""
+        quoted = cls._wrapped_quote(title or "")
+        if quoted and quoted[0]:
+            name = cls._latin_name(quoted[0])
+            if name and cls._covers(name, tokens):
+                return name
+        if " - " in (title or ""):
+            left, right = [cls.clean_audio_title(part).strip() for part in title.split(" - ", 1)]
+            if cls._covers(left, tokens) and not cls._covers(right, tokens) and cls._name_side(left):
+                return left
+            if cls._covers(right, tokens) and not cls._covers(left, tokens) and cls._name_side(right):
+                return right
+        return ""
+
+    @classmethod
+    def prefer_artist_songs(cls, primary: List[Dict], extra: List[Dict], query: str) -> List[Dict]:
+        """Studio songs by this artist, one row per song, channel uploads after."""
+        tokens = cls._query_tokens(query)
+        chosen = []
+        seen_ids = set()
+        seen_titles = set()
+        query_key = cls._loose(query)
+        for item in list(primary or []) + list(extra or []):
+            artist = item.get("artist") or item.get("uploader") or ""
+            if tokens and not cls._covers(artist, tokens):
+                continue
+            title = (item.get("title") or "").strip()
+            title_key = cls._loose(title)
+            video_id = item.get("videoId")
+            if not video_id or not title_key or video_id in seen_ids or title_key in seen_titles:
+                continue
+            if title_key == query_key:
+                continue
+            seen_ids.add(video_id)
+            seen_titles.add(title_key)
+            chosen.append(item)
+        return chosen
+
+    @classmethod
+    def prefer_song_takes(cls, primary: List[Dict], extra: List[Dict], query: str) -> List[Dict]:
+        """Studio uploads of this song, official audio first. The channel stays out of the name."""
+        tokens = cls._query_tokens(query)
+        chosen = []
+        seen_ids = set()
+        for item in list(primary or []) + list(extra or []):
+            video_id = item.get("videoId")
+            if not video_id or video_id in seen_ids:
+                continue
+            blob = f"{item.get('title') or ''} {item.get('artist') or ''} {item.get('uploader') or ''}"
+            if tokens and not cls._covers(blob, tokens):
+                continue
+            seen_ids.add(video_id)
+            chosen.append(item)
+        clean = [
+            item for item in chosen
+            if "|" not in (item.get("artist") or "") and len(item.get("artist") or "") <= 48
+        ]
+        return clean or chosen
+
+    @classmethod
+    def related_search_results(
+        cls,
+        results: List[Dict],
+        query: str = "",
+        exclude_ids: Optional[List[str]] = None,
+    ) -> List[Dict]:
+        """Same search, without the studio cutoff. Covers, videos, and lyric uploads stay."""
+        excluded = {video_id for video_id in (exclude_ids or []) if video_id}
+        stop = {"official", "audio", "topic", "the", "by", "mv", "song", "ft", "feat"}
+        tokens = [token for token in cls._loose(query).split() if token not in stop and len(token) > 1]
+        ranked = []
+        seen = set()
+        for index, item in enumerate(results or []):
+            video_id = item.get("videoId")
+            if not video_id or video_id in excluded or video_id in seen:
+                continue
+            title = item.get("title") or ""
+            uploader = item.get("uploader") or ""
+            blob = f"{title} {uploader}"
+            if tokens:
+                missing = sum(1 for token in tokens if not cls._covers(blob, [token]))
+                if missing >= len(tokens):
+                    continue
+                if len(tokens) >= 4 and missing > len(tokens) // 2:
+                    continue
+            else:
+                missing = 0
+            seen.add(video_id)
+            performer = cls.artist_from_result(title, uploader)
+            seconds = cls._duration_seconds(item.get("duration"))
+            if seconds is None or seconds <= 600:
+                bucket = 0
+            elif seconds <= 1200:
+                bucket = 1
+            else:
+                bucket = 2
+            ranked.append((missing, bucket, index, {**item, "artist": performer or uploader}))
+        ranked.sort()
+        return [row[-1] for row in ranked]
+
+    @classmethod
+    def _text_has(cls, haystack: str, needle: str) -> bool:
+        hay = cls._loose(haystack)
+        need = cls._loose(needle)
+        if not need:
+            return False
+        if len(need) <= 3:
+            return need in hay.split()
+        return need.replace(" ", "") in hay.replace(" ", "")
+
+    @classmethod
+    def _query_matches(cls, haystack: str, query: str) -> bool:
+        stop = {"official", "audio", "topic", "the", "by", "mv", "song"}
+        tokens = [token for token in cls._loose(query).split() if token not in stop and len(token) > 1]
+        if not tokens:
+            return True
+        hay = cls._loose(haystack)
+        return all(token in hay for token in tokens)
+
+    @staticmethod
+    def _loose(value: str) -> str:
+        text = (value or "").casefold()
+        text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
+        return re.sub(r"\s+", " ", text).strip()
+
+    @classmethod
+    def clean_audio_title(cls, title: str) -> str:
+        def drop(match: re.Match) -> str:
+            return " " if cls._AUDIO_NOISE.search(match.group(0)) else match.group(0)
+
+        cleaned = cls._AUDIO_NOISE_GROUP.sub(drop, title or "")
+        cleaned = re.sub(r"\s+\bmv\b", " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"\s+(?:official\s+audio|audio\s+officiel|audio\s+oficial|offizielles\s+audio|audio\s+ufficiale)\s*$",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" -")
+        return cleaned or (title or "")
+
+    @classmethod
+    def artist_from_result(cls, title: str, uploader: str) -> str:
+        """Performer named in the title. YouTube channels such as SMTOWN are not the artist."""
+        channel = (uploader or "").strip()
+        topic = re.sub(r"\s*-\s*topic$", "", channel, flags=re.IGNORECASE).strip()
+        if topic and topic.casefold() != channel.casefold():
+            return topic
+
+        quoted = cls._wrapped_quote(title or "")
+        if quoted and quoted[0]:
+            name = cls._latin_name(quoted[0])
+            if name:
+                return name
+
+        channel_name = re.sub(r"vevo$", "", channel, flags=re.IGNORECASE).strip()
+        if " - " in (title or "") and len(cls._loose(channel_name)) >= 3:
+            left, right = [part.strip() for part in title.split(" - ", 1)]
+            other = {id(left): right, id(right): left}
+            for side in (left, right):
+                if cls._name_side(side):
+                    continue
+                if cls._same_credit(side, channel_name) and cls._name_side(other[id(side)]):
+                    return cls.clean_audio_title(other[id(side)])
+            for side in (left, right):
+                if cls._same_credit(side, channel_name):
+                    return cls.clean_audio_title(side)
+        if " - " in (title or "") and cls._LYRICS.search(title or ""):
+            left = title.split(" - ", 1)[0].strip()
+            if 1 <= len(left.split()) <= 5:
+                return cls.clean_audio_title(left)
+        return channel
+
+    _ARTIST_NOISE = re.compile(
+        r"\b(?:official|audio|lyric|lyrics|video|topic|playlist|hours?|mv|hd|live|remix|cover|version)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _name_side(cls, value: str) -> bool:
+        if re.search(r"[|/]", value or ""):
+            return False
+        words = cls._loose(value).split()
+        if not words or len(words) > 5:
+            return False
+        if any(any(ch.isdigit() for ch in word) for word in words):
+            return False
+        if cls._ARTIST_NOISE.search(value or ""):
+            return False
+        return True
+
+    @classmethod
+    def _artist_beside_title(cls, title: str, query: str, uploader: str = "") -> str:
+        """Use Artist - Title when the query names only one side."""
+        if " - " not in (title or ""):
+            return ""
+        left, right = [cls.clean_audio_title(part).strip() for part in title.split(" - ", 1)]
+        stop = {"official", "audio", "topic", "the", "by", "mv", "song", "ft", "feat"}
+        tokens = [
+            token for token in cls._loose(query).split()
+            if token not in stop and len(token) > 1
+        ]
+        channel = [
+            token for token in cls._loose(uploader).split()
+            if token not in stop and len(token) > 1
+        ]
+
+        def overlap(side: str) -> int:
+            return len(set(cls._loose(side).split()) & set(tokens))
+
+        def channel_role(side: str) -> str:
+            side_tokens = [
+                token for token in cls._loose(side).split()
+                if token not in stop and len(token) > 1
+            ]
+            if not channel or not side_tokens:
+                return ""
+            if cls._covers(side, channel) and cls._covers(uploader, side_tokens):
+                return "exact"
+            if cls._covers(side, channel):
+                return "contains"
+            return ""
+
+        left_hit, right_hit = overlap(left), overlap(right)
+        if channel and left_hit and right_hit:
+            left_role, right_role = channel_role(left), channel_role(right)
+            if left_role == "exact" and cls._name_side(left):
+                return left
+            if right_role == "exact" and cls._name_side(right):
+                return right
+            if left_role == "contains" and right_role != "exact" and cls._name_side(right):
+                return right
+            if right_role == "contains" and left_role != "exact" and cls._name_side(left):
+                return left
+        if left_hit and right_hit:
+            if cls._name_side(left):
+                return left
+            if cls._name_side(right):
+                return right
+        if right_hit > left_hit and left_hit == 0 and cls._name_side(left):
+            return left
+        if left_hit > right_hit and right_hit == 0 and cls._name_side(right):
+            return right
+        return ""
+
+    @classmethod
+    def _search_options(cls) -> dict:
+        """Listing options only. Stream extraction (formats, JS runtimes) is not needed to search."""
+        return {
+            'quiet': True,
+            'no_warnings': True,
+            'extract_flat': True,
+            'skip_download': True,
+            'ignoreerrors': True,
+            'noplaylist': True,
+            'socket_timeout': 6,
+            'retries': 0,
+            'extractor_retries': 0,
+            'http_headers': cls.get_common_headers(),
+            'nocheckcertificate': True,
+            'no_color': True,
+            'extractor_args': {
+                'youtube': {'skip': ['hls', 'dash', 'translated_subs']}
+            },
+            **cls._get_cookie_opts(),
+        }
+
+    _YOUTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+    _YOUTUBE_WALK = (
+        "contents",
+        "twoColumnSearchResultsRenderer",
+        "primaryContents",
+        "sectionListRenderer",
+        "itemSectionRenderer",
+        "onResponseReceivedCommands",
+        "appendContinuationItemsAction",
+        "continuationItems",
+    )
+
+    @classmethod
+    def youtube_search_page(cls, query: str, continuation: str = "") -> tuple:
+        """One page of YouTube search results and the token for the next page."""
+        payload = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241210.01.00",
+                    "hl": "en",
+                    "gl": "US",
+                }
+            }
+        }
+        if continuation:
+            payload["continuation"] = continuation
+        else:
+            payload["query"] = (query or "").strip()
+        response = requests.post(
+            cls._YOUTUBE_SEARCH_URL,
+            json=payload,
+            headers={
+                "User-Agent": cls.get_common_headers()["User-Agent"],
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=(2.5, 5),
+        )
+        response.raise_for_status()
+        videos = []
+        token = cls._collect_youtube_videos(response.json(), videos, set())
+        return videos, token
+
+    @classmethod
+    def _collect_youtube_videos(cls, node, videos: list, seen: set, depth: int = 0) -> str:
+        if depth > 12:
+            return ""
+        token = ""
+        if isinstance(node, list):
+            for item in node:
+                found = cls._collect_youtube_videos(item, videos, seen, depth + 1)
+                token = token or found
+            return token
+        if not isinstance(node, dict):
+            return ""
+        renderer = node.get("videoRenderer")
+        if isinstance(renderer, dict):
+            item = cls._video_from_renderer(renderer)
+            video_id = item.get("videoId") if item else ""
+            if video_id and video_id not in seen:
+                seen.add(video_id)
+                videos.append(item)
+        command = (
+            (node.get("continuationItemRenderer") or {}).get("continuationEndpoint") or {}
+        ).get("continuationCommand") or {}
+        if command.get("token"):
+            token = command["token"]
+        for key in cls._YOUTUBE_WALK:
+            if key in node:
+                found = cls._collect_youtube_videos(node[key], videos, seen, depth + 1)
+                token = token or found
+        return token
+
+    @classmethod
+    def _video_from_renderer(cls, video: dict) -> Optional[Dict]:
+        video_id = video.get("videoId") or ""
+        if len(video_id) != 11:
+            return None
+        for badge in video.get("badges") or []:
+            label = ((badge.get("metadataBadgeRenderer") or {}).get("label") or "").upper()
+            if label in {"LIVE", "SHORTS"}:
+                return None
+        length = ((video.get("lengthText") or {}).get("simpleText")) or ""
+        seconds = cls._duration_seconds(length)
+        if seconds is not None and seconds < 61:
+            return None
+        title_runs = (video.get("title") or {}).get("runs") or []
+        title = "".join(part.get("text") or "" for part in title_runs) or (video.get("title") or {}).get("simpleText") or "No Title"
+        owner_runs = (video.get("ownerText") or {}).get("runs") or (video.get("longBylineText") or {}).get("runs") or []
+        uploader = (owner_runs[0].get("text") if owner_runs else "") or "Unknown"
+        views = (
+            (video.get("viewCountText") or {}).get("simpleText")
+            or (video.get("shortViewCountText") or {}).get("simpleText")
+            or "0 views"
+        )
+        return {
+            "title": str(title)[:100],
+            "thumbnail_url": f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg",
+            "videoId": video_id,
+            "uploader": str(uploader)[:50],
+            "duration": length or "Live/Unknown",
+            "view_count": views,
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+        }
+
+    @classmethod
+    def _youtube_results(cls, query: str, limit: int) -> List[Dict]:
+        started = time.perf_counter()
+        videos, token = cls.youtube_search_page(query)
+        if token and len(videos) < limit:
+            more, _next = cls.youtube_search_page(query, token)
+            seen = {item.get("videoId") for item in videos}
+            for item in more:
+                video_id = item.get("videoId")
+                if video_id and video_id not in seen:
+                    seen.add(video_id)
+                    videos.append(item)
+                if len(videos) >= limit:
+                    break
+        print(f"[SEARCH] {len(videos[:limit])} videos in {time.perf_counter() - started:.2f}s")
+        return videos[:limit]
 
     # Perform search based on keywords and return 20 results
     @classmethod
     def perform_search(cls, query: str, limit: Optional[int] = None) -> List[Dict]:
+        if not query:
+            return []
+        target_limit = limit if limit else 20
+        clean_query = query.strip()
+        try:
+            found = cls._youtube_results(clean_query, target_limit)
+            if found:
+                return found
+        except Exception as exc:
+            print(f"[SEARCH] Direct search failed for '{clean_query}': {exc}")
+        return cls._ytdlp_search(clean_query, target_limit)
+
+    @classmethod
+    def _ytdlp_search(cls, query: str, limit: Optional[int] = None) -> List[Dict]:
         if not query:
             return []
         try:
@@ -166,34 +831,12 @@ class SearchHelper:
             clean_query = query.strip()
             print(f"[{thread_name}] Searching for: '{clean_query}'")
 
-            search_opts = {
-                'quiet': True,
-                'no_warnings': True,
-                'extract_flat': 'in_playlist',
-                'skip_download': True,
-                'ignoreerrors': True,
-                'geo_bypass': True,
-                'noplaylist': True,
-                'socket_timeout': 8,
-                'retries': 1,
-                'format': 'best',
-                'http_headers': cls.get_common_headers(),
-                'nocheckcertificate': True,
-                'no_color': True,
-                'js_runtimes': {
-                    'deno': {'path': _DENO_PATH},
-                    'node': {},
-                },
-                'extractor_args': {
-                    'youtube': {'skip': ['hls', 'dash', 'translated_subs']}
-                },
-                **cls._get_cookie_opts(),
-            }
-
-            fetch_count = (limit * 2) if limit else 40
-            with yt_dlp.YoutubeDL(search_opts) as ydl:
+            # One YouTube page is about 20 videos. Fetching twice the limit
+            # waits on extra pages before any row can be returned.
+            target_limit = limit if limit else 20
+            with yt_dlp.YoutubeDL(cls._search_options()) as ydl:
                 search_results = ydl.extract_info(
-                    f"ytsearch{fetch_count}:{clean_query}", download=False
+                    f"ytsearch{target_limit}:{clean_query}", download=False
                 )
 
             if not search_results or 'entries' not in search_results:
@@ -201,7 +844,6 @@ class SearchHelper:
 
             filtered = []
             seen = set()
-            target_limit = limit if limit else 20
 
             for entry in search_results.get('entries', []):
                 if not entry or not cls.is_valid_video(entry):
@@ -277,6 +919,9 @@ class SearchHelper:
                         return {
                             'stream_url':    info['url'],
                             'title':         info.get('title', 'Unknown Title'),
+                            'artist':        info.get('artist') or '',
+                            'song_name':     info.get('track') or '',
+                            'uploader':      info.get('uploader') or info.get('channel') or '',
                             'duration':      info.get('duration', 0),
                             'thumbnail_url': f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg",
                             'format':        'mp3',

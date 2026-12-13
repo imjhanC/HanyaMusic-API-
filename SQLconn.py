@@ -9,6 +9,15 @@ _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Credential
 load_dotenv(dotenv_path=_env_path if os.path.exists(_env_path) else None)
 
 
+def _use_installed_driver(url: str) -> str:
+    """SQLAlchemy 2.1 reads postgresql:// as psycopg 3. This image installs psycopg2."""
+    parts = urlsplit(url)
+    if parts.scheme in ("postgres", "postgresql"):
+        parts = parts._replace(scheme="postgresql+psycopg2")
+        return urlunsplit(parts)
+    return url
+
+
 def _rewrite_database_url(url: str) -> str:
     """Override host/port from env so Docker can reach host Postgres without touching secrets."""
     if not url:
@@ -16,7 +25,7 @@ def _rewrite_database_url(url: str) -> str:
     host = os.getenv("DATABASE_HOST")
     port = os.getenv("DATABASE_PORT")
     if not host and not port:
-        return url
+        return _use_installed_driver(url)
     parts = urlsplit(url)
     hostname = host or parts.hostname or "localhost"
     port_val = port or (str(parts.port) if parts.port else None)
@@ -26,7 +35,7 @@ def _rewrite_database_url(url: str) -> str:
         if parts.password is not None:
             userinfo += f":{parts.password}"
         netloc = f"{userinfo}@{netloc}"
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return _use_installed_driver(urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment)))
 
 
 DATABASE_URL = _rewrite_database_url(os.getenv("DATABASE_URL"))

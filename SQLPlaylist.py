@@ -194,6 +194,47 @@ def get_user_playlists(
     return playlists
 
 
+@router.get("/public")
+def list_public_playlists(
+    limit: int = 20,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Public playlists anyone can open. Private lists stay out."""
+    limit = min(max(limit, 1), 50)
+    rows = db.execute(
+        text("""
+            SELECT p.id, p.user_id, p.name, p.description, p.image_url, p.is_public,
+                   p.created_at, p.updated_at,
+                   COALESCE(NULLIF(u.display_name, ''), u.username) AS owner_name,
+                   COUNT(pt.id) AS track_count
+            FROM playlists p
+            JOIN users u ON u.id = p.user_id
+            LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+            WHERE p.is_public IS TRUE
+            GROUP BY p.id, u.display_name, u.username
+            ORDER BY p.updated_at DESC NULLS LAST, p.id DESC
+            LIMIT :limit
+        """),
+        {"limit": limit},
+    ).fetchall()
+    return [
+        {
+            "id": row.id,
+            "user_id": row.user_id,
+            "name": row.name,
+            "description": row.description,
+            "image_url": row.image_url,
+            "is_public": row.is_public,
+            "owner_name": row.owner_name,
+            "track_count": row.track_count,
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
+        for row in rows
+    ]
+
+
 @router.get("/{playlist_id}", response_model=PlaylistResponse)
 def get_playlist(
     playlist_id: int,
